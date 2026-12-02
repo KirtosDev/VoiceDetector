@@ -28,6 +28,8 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QObject, Signal
 
+from numwords import words_to_digits
+
 HERE = Path(__file__).resolve().parent
 LLAMA_DIR = HERE / "bin" / "llama"
 MODELS_DIR = HERE / "models"
@@ -58,6 +60,8 @@ ASSIST_DEFAULT = {
     "reasoning_budget": 1024,  # токенов на рассуждение за шаг, 0 — без лимита
     "search": "google",   # поисковик: google, yandex, bing, duckduckgo, brave, startpage (мини-браузер), bing_http
     "browser_show": True,  # показывать окно мини-браузера во время поиска
+    "browser_text": True,  # фоновый поиск только текстом: без картинок, видео, шрифтов, оформления и рекламы
+    "browser_mobile": True,  # сайты, которые пользователь просит открыть: мобильные версии (False — настольные)
     "activation": "wake", # "wake" — слово, "ptt" — только кнопка, "both" — слово и кнопка
     "ptt_key": None,      # кнопка «зажал — говоришь»: {"key": "mouse:x1" | "vk:32", "mods": [...]}, None — нет
     "ptt_block": True,    # не передавать эту кнопку другим программам
@@ -310,13 +314,24 @@ TOOLS = [
         "Use it for any question about the current time or date, or about time in another city "
         "(pass city). Never guess the time.", {"city": {"type": "string",
                                                          "description": "City for its local time; empty = here"}}),
+    _fn("browser_open", "Show something to the user in the built-in mini-browser window: open a site by name or "
+        "URL, or search on a site (YouTube, Википедия, карты, Озон, GitHub...). Use it when the user asks to open, "
+        "show or find something on a site, or says 'in your browser'. Pass site and, if they want to find "
+        "something there, query. Examples: «найди на ютубе котиков» -> site='youtube', query='котики'; "
+        "«открой хабр» -> site='хабр'.",
+        {"site": {"type": "string", "description": "site name or URL"},
+         "query": {"type": "string", "description": "what to search on that site; empty — just open it"},
+         "regular_browser": {"type": "boolean", "description": "true only if the user named Chrome, Edge, Firefox, "
+                             "Opera or «обычный браузер»: then it opens there instead of the mini-browser"}},
+        ["site"]),
     _fn("net_read", "Read a web page as plain text (first ~6000 characters).", {"url": {"type": "string"}}, ["url"]),
     _fn("launch_app", "Start an installed application by its name (e.g. 'telegram', 'блокнот', 'chrome', "
         "'discord', 'калькулятор').", {"name": {"type": "string"}}, ["name"]),
-    _fn("open_url", "Open a web link in the default browser. Use full https:// URLs.",
+    _fn("open_url", "Open a web link in the user's regular browser (Chrome, Edge...). Use only when the user "
+        "names that browser («в хроме», «в обычном браузере»); otherwise use browser_open. Full https:// URL.",
         {"url": {"type": "string"}}, ["url"]),
-    _fn("browser_search", "Open a Google search in the user's browser (only when the user asks to show or open "
-        "a search).", {"query": {"type": "string"}}, ["query"]),
+    _fn("browser_search", "Open a Google search in the user's regular browser (Chrome, Edge...), only when the "
+        "user names that browser; otherwise use browser_open.", {"query": {"type": "string"}}, ["query"]),
     _fn("open_folder", "Open a folder in File Explorer. Known names: desktop, downloads, documents, pictures, "
         "music, videos, or a full path.", {"path": {"type": "string"}}, ["path"]),
     _fn("media", "Media and volume keys: play_pause, next, prev, stop, volume_up, volume_down, mute.",
@@ -430,6 +445,43 @@ def t_net_search(args):
     if not res:
         return (note + "\n" if note else "") + "no results"
     return _format_results([{"title": t, "url": u, "snippet": s} for t, u, s in res], note=note)
+
+
+def t_browser_open(args):
+    """Показать пользователю сайт во встроенном мини-браузере: адрес, сайт по названию, поиск на сайте."""
+    target = str(args.get("site") or args.get("url") or "").strip()
+    query = str(args.get("query") or "").strip()
+    if not target and not query:
+        raise ToolError("say which site to open or what to search")
+    if BROWSER is None:  # нет мини-браузера — в обычном браузере
+        try:
+            from browser import site_url
+            url = site_url(target or "google", query)
+        except Exception:
+            url = None
+        _open(url or f"https://www.google.com/search?q={urllib.parse.quote_plus((target + ' ' + query).strip())}")
+        return "mini-browser is not available, opened in the default browser"
+    from browser import site_url
+    url = site_url(target or "google", query)
+    how = "opened"
+    if url is None:  # незнакомый сайт по названию: найти его адрес поиском
+        try:
+            res, _, _ = BROWSER.search(f"{target} официальный сайт", SEARCH.get("engine") or "google")
+            url = res[0]["url"] if res else None
+        except Exception:
+            url = None
+        if url and query:  # искать на незнакомом сайте не умеем — поиск по сайту через Google
+            host = urllib.parse.urlparse(url).netloc
+            url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query + ' site:' + host)}"
+            how = "opened a Google search limited to that site"
+        elif not url:
+            url = "https://www.google.com/search?q=" + urllib.parse.quote_plus((target + " " + query).strip())
+            how = "site not found, opened a Google search for it"
+    if args.get("regular_browser") in (True, "true", "True", 1):
+        _open(url)
+        return f"{how} in the user's regular browser: {url}"
+    BROWSER.navigate(url)
+    return f"{how} in the mini-browser window: {url}"
 
 
 def _search_http(q):
@@ -695,7 +747,7 @@ def t_datetime(args):
     return _fmt_dt(there, place) + f" ({g.get('timezone', '')})\n" + here
 
 
-HANDLERS = {"net_search": t_net_search, "datetime": t_datetime, "net_read": t_net_read, "launch_app": t_launch_app,
+HANDLERS = {"net_search": t_net_search, "datetime": t_datetime, "browser_open": t_browser_open, "net_read": t_net_read, "launch_app": t_launch_app,
             "open_url": t_open_url, "browser_search": t_browser_search, "open_folder": t_open_folder,
             "media": t_media, "weather": t_weather}
 
@@ -1350,6 +1402,10 @@ class Assistant(QObject):
     def _work(self, text, speak):
         try:
             self.log.emit(f"🗣 {text}")
+            num = words_to_digits(text)  # «тридцать девяносто» -> «3090»: модель не гадает, какое число
+            if num != text:
+                self.log.emit(f"🔢 {num}")
+                text = num
             t0 = time.time()
             self._ensure_llm()
             if not self.server.native_tools and getattr(self, "_warned", None) != self.server.key:

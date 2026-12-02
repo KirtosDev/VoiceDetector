@@ -911,10 +911,34 @@ class MainWindow(QWidget):
             self.as_search.setToolTip("Мини-браузер недоступен: нет пакета PySide6-WebEngine")
         form.addRow("Поиск:", srow)
 
+        brow = QHBoxLayout()
+        self.as_btext = QCheckBox("Фоновый поиск только текстом")
+        self.as_btext.setToolTip("Страница поиска не грузит картинки, видео, звук, шрифты, оформление и рекламу: "
+                                 "помощнику нужен только текст. Если поисковик просит проверку, она грузится целиком")
+        self.as_btext.setChecked(bool(self.a.get("browser_text", True)))
+        self.as_btext.toggled.connect(self._as_btext)
+        brow.addWidget(self.as_btext)
+        brow.addWidget(QLabel("Открытые сайты:"))
+        self.as_bmobile = QComboBox()
+        self.as_bmobile.addItem("Мобильная версия", True)
+        self.as_bmobile.addItem("Настольная версия", False)
+        self.as_bmobile.setToolTip("Как мини-браузер представляется сайтам, которые ты просишь открыть: мобильные "
+                                   "версии легче и грузятся быстрее")
+        self.as_bmobile.setCurrentIndex(0 if self.a.get("browser_mobile", True) else 1)
+        self.as_bmobile.currentIndexChanged.connect(self._as_bmobile)
+        brow.addWidget(self.as_bmobile)
+        brow.addStretch(1)
+        if BR is None:
+            self.as_btext.setEnabled(False)
+            self.as_bmobile.setEnabled(False)
+        form.addRow("Мини-браузер:", brow)
+
         self.browser = None
         if BR is not None:
             self.browser = BR.MiniBrowser(os.path.join(SETTINGS_DIR, "browser"))
             self.browser.show_on_search = bool(self.a.get("browser_show", True))
+            self.browser.text_search = bool(self.a.get("browser_text", True))
+            self.browser.mobile_sites = bool(self.a.get("browser_mobile", True))
             self.browser.notice.connect(self.asst.log.emit)
             self.browser.notice.connect(lambda m: self.tray.showMessage("VoiceDetector", m,
                                                                         QSystemTrayIcon.Warning, 8000))
@@ -1007,8 +1031,21 @@ class MainWindow(QWidget):
         v.addLayout(qrow)
 
         self.asst.log.connect(self.as_log.appendPlainText)
+        self.asst.log.connect(self._as_logfile)
         self.asst.state.connect(self.as_state.setText)
         return page
+
+    def _as_logfile(self, line):
+        """Журнал помощника ещё и в файл assistant.log в папке настроек (старый — в assistant.log.1)."""
+        try:
+            os.makedirs(SETTINGS_DIR, exist_ok=True)
+            p = os.path.join(SETTINGS_DIR, "assistant.log")
+            if os.path.exists(p) and os.path.getsize(p) > 2_000_000:
+                os.replace(p, p + ".1")
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+        except OSError:
+            pass
 
     def _as_slider(self, key, lo, hi, step, fmt):
         """Ползунок настройки помощника с подписью значения; сохраняется сразу."""
@@ -1118,6 +1155,17 @@ class MainWindow(QWidget):
         self._as_set("browser_show", v)
         if self.browser:
             self.browser.show_on_search = v
+
+    def _as_btext(self, v):
+        self._as_set("browser_text", v)
+        if self.browser:
+            self.browser.text_search = v  # со следующего поиска
+
+    def _as_bmobile(self, i):
+        v = bool(self.as_bmobile.itemData(i))
+        self._as_set("browser_mobile", v)
+        if self.browser:
+            self.browser.set_mobile(v)  # открытая страница перезагрузится в новой версии
 
     def _as_vosk_changed(self, i):
         self._as_set("vosk_model", self.as_vosk.itemData(i) or "")
