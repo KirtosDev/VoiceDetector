@@ -51,6 +51,8 @@ ASSIST_DEFAULT = {
     "mic_sens": 70,       # чувствительность микрофона 0..100: 100 — слышит всё, 0 — только громкую речь
     "send_delay": 800,    # мс тишины после фразы перед отправкой модели (куски речи склеиваются)
     "tts_volume": 100,    # громкость озвучки, %
+    "max_steps": 6,       # шагов модели на один вопрос (каждый шаг — ответ или пачка вызовов инструментов)
+    "max_tokens": 600,    # максимальный размер ответа модели за шаг, токенов
 }
 
 
@@ -830,11 +832,20 @@ class Assistant(QObject):
         for q, a in self.history:
             msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a or "(done)"}]
         msgs.append({"role": "user", "content": text})
-        for _ in range(6):
+        steps = max(1, int(self.s.get("max_steps") or 6))
+        for step in range(steps):
             if self.cancel.is_set():
                 return ""
-            resp = self.server.chat({"messages": msgs, "tools": TOOLS, "tool_choice": "auto",
-                                     "temperature": 0.4, "top_p": 0.8, "max_tokens": 600})
+            last = step == steps - 1
+            if last:  # последний шаг: без инструментов, пусть отвечает тем, что уже нашёл
+                msgs.append({"role": "system", "content": "Step limit reached: answer now with what you have, "
+                                                          "do not call tools."})
+            payload = {"messages": msgs, "temperature": 0.4, "top_p": 0.8,
+                       "max_tokens": max(50, int(self.s.get("max_tokens") or 600))}
+            if not last:
+                payload["tools"] = TOOLS
+                payload["tool_choice"] = "auto"
+            resp = self.server.chat(payload)
             msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
             calls = msg.get("tool_calls") or []
             content = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.S).strip()
@@ -857,7 +868,7 @@ class Assistant(QObject):
     # ---- озвучка
     def _speak(self, text):
         text = re.sub(r"https?://\S+", "", text)
-        text = re.sub(r"[*#_`>|]", "", text).strip()[:800]
+        text = re.sub(r"[*#_`>|]", "", text).strip()[:max(800, int(self.s.get("max_tokens") or 600) * 6)]
         if not text:
             return
         try:
