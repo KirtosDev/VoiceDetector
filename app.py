@@ -787,6 +787,31 @@ class MainWindow(QWidget):
         lrow.addStretch(1)
         form.addRow("Лимиты:", lrow)
 
+        rrow = QHBoxLayout()
+        self.as_think = QCheckBox("Рассуждать")
+        self.as_think.setToolTip("Модель сначала думает, потом отвечает: умнее, но дольше. Работает только у "
+                                 "моделей с рассуждениями (Qwen3.5, gpt-oss, *Thinking); Qwen3-4B-Instruct не умеет")
+        self.as_think.setChecked(bool(self.a["reasoning"]))
+        rrow.addWidget(self.as_think)
+        self.as_budget = QSpinBox()
+        self.as_budget.setRange(0, 16384)
+        self.as_budget.setSingleStep(256)
+        self.as_budget.setPrefix("бюджет ")
+        self.as_budget.setSuffix(" токенов")
+        self.as_budget.setSpecialValueText("бюджет без лимита")
+        self.as_budget.setToolTip("Сколько токенов модель может потратить на рассуждение за шаг; 0 — без лимита")
+        self.as_budget.setValue(int(self.a["reasoning_budget"]))
+        self.as_budget.setEnabled(self.as_think.isChecked())
+        self.as_budget.valueChanged.connect(lambda x: self._as_set("reasoning_budget", x))
+        rrow.addWidget(self.as_budget)
+        rrow.addStretch(1)
+
+        def think_toggled(on):
+            self._as_set("reasoning", on)
+            self.as_budget.setEnabled(on)
+        self.as_think.toggled.connect(think_toggled)
+        form.addRow("Рассуждения:", rrow)
+
         vrow = QHBoxLayout()
         self.as_voice = QComboBox()
         voices = list_voices()

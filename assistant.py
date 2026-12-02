@@ -53,7 +53,19 @@ ASSIST_DEFAULT = {
     "tts_volume": 100,    # громкость озвучки, %
     "max_steps": 6,       # шагов модели на один вопрос (каждый шаг — ответ или пачка вызовов инструментов)
     "max_tokens": 600,    # максимальный размер ответа модели за шаг, токенов
+    "reasoning": False,   # рассуждения (только у моделей, которые умеют думать: Qwen3.5, gpt-oss, Thinking)
+    "reasoning_budget": 1024,  # токенов на рассуждение за шаг, 0 — без лимита
 }
+
+
+def reasoning_fields(s):
+    """Поля запроса llama-server для рассуждений (как agent.reasoning_request в llm-panel).
+    Модели без рассуждений эти поля игнорируют."""
+    if not s.get("reasoning"):
+        return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none",
+                "reasoning_budget_tokens": 0}
+    b = int(s.get("reasoning_budget") or 0)
+    return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": b if b > 0 else -1}
 
 
 def gate_db(sens):
@@ -145,6 +157,23 @@ class LlamaServer:
         self.log_path = log_path
         self.last_use = 0.0
         self.job = _Job()
+        self.port = PORT
+        self.ngl = 99  # слоёв на видеокарте
+
+    @staticmethod
+    def _free_port():
+        """Свободный порт: другой экземпляр программы или чужой сервер на PORT не перехватят наши запросы."""
+        import socket
+        for p in [PORT] + list(range(PORT + 1, PORT + 50)):
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", p))
+                    return p
+                except OSError:
+                    continue
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
 
     def running(self):
         return self.proc is not None and self.proc.poll() is None
@@ -163,8 +192,9 @@ class LlamaServer:
                 raise RuntimeError(f"Файл модели не найден: {model}")
             if on_state:
                 on_state("загружаю модель…")
-            args = [str(exe), "-m", model, "-c", str(ctx), "-ngl", "99", "-np", "1",
-                    "--host", "127.0.0.1", "--port", str(PORT), "--jinja"]
+            self.port = self._free_port()
+            args = [str(exe), "-m", model, "-c", str(ctx), "-ngl", str(self.ngl), "-np", "1",
+                    "--host", "127.0.0.1", "--port", str(self.port), "--jinja"]
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
             log = open(self.log_path, "wb")
             self.proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -178,7 +208,7 @@ class LlamaServer:
                     self.key = None
                     raise RuntimeError("llama-server завершился при загрузке: " + self._log_tail())
                 try:
-                    if _http_json(f"http://127.0.0.1:{PORT}/health", timeout=2).get("status") == "ok":
+                    if _http_json(f"http://127.0.0.1:{self.port}/health", timeout=2).get("status") == "ok":
                         self.last_use = time.time()
                         return
                 except Exception:
@@ -216,7 +246,7 @@ class LlamaServer:
     def chat(self, payload, timeout=120):
         self.last_use = time.time()
         try:
-            return _http_json(f"http://127.0.0.1:{PORT}/v1/chat/completions", payload, timeout)
+            return _http_json(f"http://127.0.0.1:{self.port}/v1/chat/completions", payload, timeout)
         finally:
             self.last_use = time.time()
 
@@ -840,13 +870,20 @@ class Assistant(QObject):
             if last:  # последний шаг: без инструментов, пусть отвечает тем, что уже нашёл
                 msgs.append({"role": "system", "content": "Step limit reached: answer now with what you have, "
                                                           "do not call tools."})
-            payload = {"messages": msgs, "temperature": 0.4, "top_p": 0.8,
-                       "max_tokens": max(50, int(self.s.get("max_tokens") or 600))}
+            think = bool(self.s.get("reasoning"))
+            budget = int(self.s.get("reasoning_budget") or 0)
+            # рассуждение тратит те же max_tokens, поэтому к размеру ответа прибавляется его бюджет
+            mt = max(50, int(self.s.get("max_tokens") or 600)) + ((budget if budget > 0 else 4096) if think else 0)
+            payload = {"messages": msgs, "temperature": 0.4, "top_p": 0.8, "max_tokens": mt,
+                       **reasoning_fields(self.s)}
             if not last:
                 payload["tools"] = TOOLS
                 payload["tool_choice"] = "auto"
-            resp = self.server.chat(payload)
+            resp = self.server.chat(payload, timeout=600 if think else 120)
             msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
+            rc = str(msg.get("reasoning_content") or "")
+            if rc:
+                self.log.emit(f"   💭 рассуждал {len(rc)} знаков")
             calls = msg.get("tool_calls") or []
             content = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.S).strip()
             if not calls:
