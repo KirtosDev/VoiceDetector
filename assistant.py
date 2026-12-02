@@ -55,6 +55,8 @@ ASSIST_DEFAULT = {
     "max_tokens": 600,    # максимальный размер ответа модели за шаг, токенов
     "reasoning": False,   # рассуждения (только у моделей, которые умеют думать: Qwen3.5, gpt-oss, Thinking)
     "reasoning_budget": 1024,  # токенов на рассуждение за шаг, 0 — без лимита
+    "vosk_model": "",     # папка модели Vosk в models\ ("" — самая точная из имеющихся)
+    "barge_in": True,    # заговорил во время ответа — озвучка обрывается и помощник слушает новую команду
 }
 
 
@@ -81,14 +83,22 @@ Technical rules:
 action, up to four short sentences for an answer. No lists, no markdown, no links, no URLs, no emoji. Write \
 numbers and units the way they are spoken.
 - Use tools to act. Do only what was asked. Never claim an action succeeded unless the tool result says so.
-- For facts, news, weather, prices or anything you are not sure about, call net_search (and net_read if snippets \
+- For weather call the weather tool with the city (if no city was named, ask which one).
+- For facts, news, prices or anything you are not sure about, call net_search (and net_read if snippets \
 are not enough), then answer briefly. Do not open the browser for such questions unless asked to show something.
 - Search queries: short, like a person types them ("курс доллара", "погода Москва"), never add dates or years.
 - If a tool answers AMBIGUOUS, ask the user which option they meant.
 Current date and time: {now}. This is the real current date: your own knowledge is older, so never call this date \
 the future; for anything recent rely on net_search."""
 
-STOP_WORDS = {"стоп", "хватит", "замолчи", "отмена", "тихо", "заткнись"}
+# «стоп», «хватит», «молчи», «замолкни», «умолкни», «заткнись», «не говори», «помолчи», «тихо»…
+STOP_RE = re.compile(r"^(стоп|хват|замолч|замолк|умолк|молч|помолч|заткн|отмен|тихо|тишин|прекрат|"
+                     r"перестан|достаточ|харе|харэ|цыц)\w*$")
+STOP_PAIRS = re.compile(r"\bне\s+(говор|болта|надо|нужно)\w*")
+# слова чисел и единиц: озвучка читает «-3,6 °C» как «минус три целых шесть градуса», это тоже эхо
+NUM_WORDS = ("ноль один одна два две три четыр пять шест семь восем девят десят дцат двадц тридц сорок пятьд "
+             "шестьд семьд восемьд девян сто двест трист четырест сот тысяч миллион минус плюс целы десят сотых "
+             "градус процент метр километр секунд минут час рубл доллар евро").split()
 AWAIT_SEC = 8  # после одного слова-обращения ждём команду столько секунд
 
 
@@ -159,6 +169,7 @@ class LlamaServer:
         self.job = _Job()
         self.port = PORT
         self.ngl = 99  # слоёв на видеокарте
+        self.native_tools = True  # шаблон модели умеет tools; нет — инструменты через текстовый JSON
 
     @staticmethod
     def _free_port():
@@ -210,12 +221,21 @@ class LlamaServer:
                 try:
                     if _http_json(f"http://127.0.0.1:{self.port}/health", timeout=2).get("status") == "ok":
                         self.last_use = time.time()
+                        self.native_tools = self._has_tools()
                         return
                 except Exception:
                     pass
                 time.sleep(0.5)
             self._stop()
             raise RuntimeError("Модель не загрузилась за 4 минуты")
+
+    def _has_tools(self):
+        """Понимает ли шаблон модели инструменты (Qwen — да, Gemma 3 — нет). Не узнали — считаем, что да."""
+        try:
+            tpl = _http_json(f"http://127.0.0.1:{self.port}/props", timeout=5).get("chat_template") or ""
+            return "tools" in tpl or "tool_call" in tpl
+        except Exception:
+            return True
 
     def _log_tail(self):
         try:
@@ -260,6 +280,9 @@ def _fn(name, desc, props, req=()):
 TOOLS = [
     _fn("net_search", "Search the internet and get result titles, links and snippets. Use it to answer questions "
         "about facts, news, weather, prices. Snippets are often enough.", {"query": {"type": "string"}}, ["query"]),
+    _fn("weather", "Current weather and 3-day forecast for a city. Always use it for weather questions "
+        "instead of net_search.", {"city": {"type": "string", "description": "City name, e.g. 'Москва'"}},
+        ["city"]),
     _fn("net_read", "Read a web page as plain text (first ~6000 characters).", {"url": {"type": "string"}}, ["url"]),
     _fn("launch_app", "Start an installed application by its name (e.g. 'telegram', 'блокнот', 'chrome', "
         "'discord', 'калькулятор').", {"name": {"type": "string"}}, ["name"]),
@@ -529,15 +552,102 @@ def t_media(args):
     return f"pressed {action}"
 
 
+WMO = {0: "ясно", 1: "в основном ясно", 2: "переменная облачность", 3: "пасмурно", 45: "туман", 48: "изморозь",
+       51: "слабая морось", 53: "морось", 55: "сильная морось", 56: "ледяная морось", 57: "ледяная морось",
+       61: "небольшой дождь", 63: "дождь", 65: "сильный дождь", 66: "ледяной дождь", 67: "ледяной дождь",
+       71: "небольшой снег", 73: "снег", 75: "сильный снег", 77: "снежная крупа", 80: "ливень", 81: "ливень",
+       82: "сильный ливень", 85: "снегопад", 86: "сильный снегопад", 95: "гроза", 96: "гроза с градом",
+       99: "гроза с градом"}
+
+
+def t_weather(args):
+    """Погода через Open-Meteo (без ключа): сейчас и на 3 дня."""
+    city = _arg(args, "city")
+    q = urllib.parse.urlencode({"name": city, "count": 1, "language": "ru", "format": "json"})
+    geo = json.loads(_fetch("https://geocoding-api.open-meteo.com/v1/search?" + q)).get("results") or []
+    if not geo:
+        raise ToolError(f"city '{city}' not found")
+    g = geo[0]
+    q = urllib.parse.urlencode({
+        "latitude": g["latitude"], "longitude": g["longitude"], "timezone": "auto", "forecast_days": 3,
+        "wind_speed_unit": "ms",
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"})
+    w = json.loads(_fetch("https://api.open-meteo.com/v1/forecast?" + q))
+    c, d = w.get("current") or {}, w.get("daily") or {}
+    place = ", ".join(x for x in (g.get("name"), g.get("admin1"), g.get("country")) if x)
+    out = [f"{place}. Now ({c.get('time', '')}): {c.get('temperature_2m')}°C, feels like "
+           f"{c.get('apparent_temperature')}°C, {WMO.get(c.get('weather_code'), '?')}, wind "
+           f"{c.get('wind_speed_10m')} m/s, humidity {c.get('relative_humidity_2m')}%."]
+    for i, day in enumerate(d.get("time") or []):
+        out.append(f"{day}: {d['temperature_2m_min'][i]}..{d['temperature_2m_max'][i]}°C, "
+                   f"{WMO.get(d['weather_code'][i], '?')}, precipitation chance "
+                   f"{d['precipitation_probability_max'][i]}%.")
+    return "\n".join(out)
+
+
 HANDLERS = {"net_search": t_net_search, "net_read": t_net_read, "launch_app": t_launch_app,
             "open_url": t_open_url, "browser_search": t_browser_search, "open_folder": t_open_folder,
-            "media": t_media}
+            "media": t_media, "weather": t_weather}
+
+
+TEXT_TOOLS = """
+
+Tools (this model calls them through text). To call a tool, reply with ONLY one JSON object and nothing else:
+{{"tool": "<name>", "args": {{...}}}}
+After that you get the tool result in the next message, then answer the user (or call another tool).
+Never say that you will check or search: call the tool right away.
+Available tools:
+{lines}"""
+
+
+def text_tools_prompt():
+    out = []
+    for t in TOOLS:
+        f = t["function"]
+        props = f["parameters"]["properties"]
+        args = ", ".join(f'"{k}": {"|".join(v["enum"]) if "enum" in v else v["type"]}' for k, v in props.items())
+        out.append(f'- {f["name"]} {{{args}}}: {f["description"]}')
+    return TEXT_TOOLS.format(lines="\n".join(out))
+
+
+def parse_text_call(content):
+    """Вызов инструмента, написанный текстом: JSON {"tool"/"name", "args"/"arguments"/"parameters"} (можно в ```),
+    или в стиле Python net_search(query="..."). -> (имя, аргументы) или None."""
+    text = re.sub(r"```(?:json|tool_code|python)?", "", content or "")
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = dec.raw_decode(text[m.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            name = obj.get("tool") or obj.get("name") or obj.get("function")
+            args = obj.get("args") or obj.get("arguments") or obj.get("parameters") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {}
+            # выдуманный инструмент тоже возвращаем: call_tool ответит ошибкой, и модель ответит сама
+            if isinstance(name, str) and name and isinstance(args, dict) and ("tool" in obj or name in HANDLERS):
+                return name, args
+    m = re.search(r"\b(" + "|".join(HANDLERS) + r")\s*\((.*?)\)", text, re.S)
+    if m:
+        args = dict(re.findall(r"(\w+)\s*=\s*[\"'](.*?)[\"']", m.group(2)))
+        return m.group(1), args
+    return None
+
+
+# обещание действия вместо вызова инструмента («сейчас поищу», «проверю погоду, подождите»)
+PROMISE_RE = re.compile(r"\b(сейчас|секунд|подожд|минутк)\w*|\b(поищ|ищу|провер|узна|посмотр|найд)\w*", re.I)
 
 
 def call_tool(name, args):
     fn = HANDLERS.get(name)
     if fn is None:
-        return f"ERROR: unknown tool {name}"
+        return (f"ERROR: there is no tool '{name}'. Available: {', '.join(HANDLERS)}. "
+                "If none fits, answer the user directly from your knowledge.")
     try:
         return str(fn(args if isinstance(args, dict) else {}))[:7000]
     except ToolError as e:
@@ -621,20 +731,37 @@ def _synth(text, voice_name, rate):
 
 
 # ====================================================================== распознавание (Vosk)
-def vosk_model_dir():
-    for p in sorted(MODELS_DIR.glob("vosk-model*")) if MODELS_DIR.is_dir() else []:
-        if p.is_dir():
+def list_vosk():
+    """Модели Vosk в models\\: [(папка, подпись)], большие (точнее) первыми."""
+    found = [p for p in MODELS_DIR.glob("vosk-model*") if p.is_dir()] if MODELS_DIR.is_dir() else []
+    found.sort(key=lambda p: ("small" in p.name, p.name))
+    return [(p, ("Small (быстрая, 45 МБ): " if "small" in p.name else "Large (точная, 1,8 ГБ): ") + p.name)
+            for p in found]
+
+
+def vosk_model_dir(name=""):
+    """Папка модели Vosk: выбранная в настройках, если есть, иначе самая точная из лежащих в models\\."""
+    found = [p for p, _ in list_vosk()]
+    for p in found:
+        if name and p.name == name:
             return p
-    return None
+    return found[0] if found else None
+
+
+def _stems(text):
+    return {w[:4] for w in re.findall(r"[\wё]+", text.lower().replace("ё", "е"))}
 
 
 class Listener(threading.Thread):
     """Слушает микрофон потоком и отдаёт законченные фразы в on_phrase. Пока mute() — звук не обрабатывается."""
 
-    def __init__(self, device, on_phrase, on_error, sens):
+    def __init__(self, device, on_phrase, on_error, sens, on_partial=None, model_dir=None):
         super().__init__(daemon=True, name="vd-listener")
         self.device = device
+        self.model_dir = model_dir
         self.on_phrase = on_phrase
+        self.on_partial = on_partial  # недоговорённая фраза (для прерывания озвучки)
+        self.prev = b""  # прошлый кадр: начало слова до открытия шлюза
         self.on_error = on_error
         self.sens = sens  # функция -> чувствительность 0..100 (читается на ходу, ползунок работает сразу)
         self.open_until = 0.0  # шлюз открыт до этого времени (хвост после громкого кадра)
@@ -646,10 +773,12 @@ class Listener(threading.Thread):
         try:
             import vosk
             vosk.SetLogLevel(-1)
-            md = vosk_model_dir()
+            md = self.model_dir or vosk_model_dir()
             if not md:
                 raise RuntimeError(f"нет модели Vosk в {MODELS_DIR}")
+            self.on_error(f"Загружаю распознавание {md.name}…")
             model = vosk.Model(str(md))
+            self.on_error(f"Слушаю ({md.name})")
             sr = int(sd.query_devices(self.device, "input")["default_samplerate"])
             rec = vosk.KaldiRecognizer(model, sr)
 
@@ -661,6 +790,7 @@ class Listener(threading.Thread):
             with sd.RawInputStream(device=self.device, samplerate=sr, blocksize=sr // 10, dtype="int16",
                                    channels=1, callback=cb):
                 muted = False
+                last = ""
                 while not self.stop_ev.is_set():
                     try:
                         data = self.q.get(timeout=0.3)
@@ -675,8 +805,14 @@ class Listener(threading.Thread):
                     data = self._gate(data)
                     if rec.AcceptWaveform(data):
                         text = json.loads(rec.Result()).get("text", "").strip()
+                        last = ""
                         if text:
                             self.on_phrase(text)
+                    elif self.on_partial:
+                        part = json.loads(rec.PartialResult()).get("partial", "").strip()
+                        if part and part != last:
+                            last = part
+                            self.on_partial(part)
         except Exception as e:
             self.on_error(f"Распознавание: {e}")
 
@@ -685,8 +821,12 @@ class Listener(threading.Thread):
         x = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
         db = 20 * np.log10(float(np.sqrt(np.mean(x * x))) + 1e-9)
         now = time.time()
+        was_open = now <= self.open_until
+        prev, self.prev = self.prev, data
         if db >= gate_db(self.sens()):
             self.open_until = now + 0.5  # не обрезать тихие окончания слов
+            if not was_open:
+                return prev + data  # и тихое начало: кадр до громкого (0,1 с) тоже отдаём
         if now <= self.open_until:
             return data
         return bytes(len(data))
@@ -715,6 +855,9 @@ class Assistant(QObject):
         self.cancel = threading.Event()
         self.await_until = 0.0
         self.speaking = False
+        self.echo_until = 0.0   # после конца озвучки ещё ловим её хвост в микрофоне
+        self.echo_stems = set()  # основы слов текущего ответа: их в микрофоне считаем эхом
+        self.mute_pieces = False
         self.device = None
         self._pending = []  # куски речи до отправки
         self._pend_timer = None
@@ -725,13 +868,14 @@ class Assistant(QObject):
     def start(self, device):
         self.device = device
         self.stop_listen()
-        if not vosk_model_dir():
+        md = vosk_model_dir(self.s.get("vosk_model") or "")
+        if not md:
             self.state.emit(f"Нет модели Vosk в {MODELS_DIR}")
             return
         self.listener = Listener(device, self._on_piece, lambda m: self.state.emit(m),
-                                 lambda: self.s.get("mic_sens", 70))
+                                 lambda: self.s.get("mic_sens", 70), self._on_partial, md)
         self.listener.start()
-        self.state.emit(f"Слушаю. Скажи «{self.s['wake_word']}» и вопрос")
+        self.log.emit(f"Распознавание: {md.name}")
         # модель грузим заранее, чтобы первый ответ не ждал загрузки
         threading.Thread(target=self._preload, daemon=True).start()
 
@@ -770,8 +914,52 @@ class Assistant(QObject):
         self.history = []
 
     # ---- фразы
+    def _in_echo(self):
+        return self.speaking or time.time() < self.echo_until
+
+    def _barge(self, text):
+        """Речь во время ответа. Эхо озвучки (слова из ответа и числа) пропускаем; стоп-слово обрывает речь,
+        а если включено barge_in, обрывает и просто новая фраза (два слова не из ответа). True — оборвали."""
+        words = re.findall(r"[\wё]+", text.lower().replace("ё", "е"))
+        mine = [w for w in words if w[:4] not in self.echo_stems]
+        own = [w for w in mine if not w.startswith(tuple(NUM_WORDS))]  # «стоп» начинается с «сто»: числа отдельно
+        if any(STOP_RE.match(w) for w in mine) or STOP_PAIRS.search(" ".join(mine)):
+            self.stop_speech()
+            self.log.emit(f"⏹ Остановлено голосом: {text}")
+            self.mute_pieces = True  # хвост этой фразы («стоп» целиком) командой не считать
+            return True
+        if self.s.get("barge_in", True) and len(own) >= 2 and len(own) * 2 >= len(words) and self.speaking:
+            self.stop_speech()
+            self.await_until = time.time() + AWAIT_SEC  # договори: фраза станет командой без слова-обращения
+            self.state.emit("Перебили, слушаю…")
+            return True
+        return False
+
+    def _on_partial(self, text):
+        if self.speaking and not self.mute_pieces:
+            self._barge(text)
+
     def _on_piece(self, text):
         """Кусок речи от Vosk. Ждём send_delay мс тишины: если договорил после паузы, куски склеиваются."""
+        if self.mute_pieces:  # фраза со стоп-словом закончилась
+            self.mute_pieces = False
+            return
+        if self.busy.locked() and not self.speaking:  # модель думает: «стоп» отменяет вопрос
+            words = re.findall(r"[\wё]+", text.lower())
+            if len(words) <= 3 and (any(STOP_RE.match(w) for w in words) or STOP_PAIRS.search(text.lower())):
+                self.stop_speech()
+                return
+        if self._in_echo():
+            if not self._barge(text) and self.await_until < time.time():
+                return  # эхо озвучки
+            if self.mute_pieces:
+                self.mute_pieces = False
+                return
+            # перебили: в команду идут только свои слова, без эха ответа
+            text = " ".join(w for w in re.findall(r"[\wё]+", text.lower().replace("ё", "е"))
+                            if w[:4] not in self.echo_stems)
+            if not text:
+                return
         with self._pend_lock:
             self._pending.append(text)
             if self._pend_timer is not None:
@@ -815,7 +1003,8 @@ class Assistant(QObject):
             self.state.emit(f"Услышано: {text}")
             return
         self.await_until = 0.0
-        if cmd in STOP_WORDS:
+        cw = cmd.split()
+        if len(cw) <= 3 and (any(STOP_RE.match(w) for w in cw) or STOP_PAIRS.search(cmd)):
             self.stop_speech()
             return
         self.ask(cmd)
@@ -839,6 +1028,10 @@ class Assistant(QObject):
             self.log.emit(f"🗣 {text}")
             t0 = time.time()
             self.server.ensure(self.s["model_path"], int(self.s["ctx"]), self.state.emit)
+            if not self.server.native_tools and getattr(self, "_warned", None) != self.server.key:
+                self._warned = self.server.key
+                self.log.emit("ℹ Шаблон этой модели не знает инструментов: вызываю их через текст (JSON). "
+                              "Надёжнее модели с инструментами, например Qwen3-4B-Instruct.")
             self.state.emit("Думаю…")
             reply = self._run(text)
             self.log.emit(f"🤖 {reply}   ({time.time() - t0:.1f} с)")
@@ -858,25 +1051,40 @@ class Assistant(QObject):
     def _run(self, text):
         sys_prompt = (self.s.get("system_prompt") or DEFAULT_PROMPT) + \
             RULES.format(now=time.strftime("%A %d.%m.%Y %H:%M"))
+        native = self.server.native_tools
+        if not native:  # шаблон модели без tools (Gemma 3 и т.п.): инструменты описаны в промпте, вызов — JSON
+            sys_prompt += text_tools_prompt()
         msgs = [{"role": "system", "content": sys_prompt}]
         for q, a in self.history:
             msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a or "(done)"}]
         msgs.append({"role": "user", "content": text})
+
+        def add_user(t):
+            # у Gemma роли строго чередуются, а роли tool нет: служебный текст идёт от пользователя
+            if msgs[-1]["role"] == "user":
+                msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n\n" + t}
+            else:
+                msgs.append({"role": "user", "content": t})
+
         steps = max(1, int(self.s.get("max_steps") or 6))
+        nudged = False
         for step in range(steps):
             if self.cancel.is_set():
                 return ""
             last = step == steps - 1
             if last:  # последний шаг: без инструментов, пусть отвечает тем, что уже нашёл
-                msgs.append({"role": "system", "content": "Step limit reached: answer now with what you have, "
-                                                          "do not call tools."})
+                note = "Step limit reached: answer now with what you have, do not call tools."
+                if native:
+                    msgs.append({"role": "system", "content": note})
+                else:
+                    add_user(note)
             think = bool(self.s.get("reasoning"))
             budget = int(self.s.get("reasoning_budget") or 0)
             # рассуждение тратит те же max_tokens, поэтому к размеру ответа прибавляется его бюджет
             mt = max(50, int(self.s.get("max_tokens") or 600)) + ((budget if budget > 0 else 4096) if think else 0)
             payload = {"messages": msgs, "temperature": 0.4, "top_p": 0.8, "max_tokens": mt,
                        **reasoning_fields(self.s)}
-            if not last:
+            if not last and native:
                 payload["tools"] = TOOLS
                 payload["tool_choice"] = "auto"
             resp = self.server.chat(payload, timeout=600 if think else 120)
@@ -886,8 +1094,31 @@ class Assistant(QObject):
                 self.log.emit(f"   💭 рассуждал {len(rc)} знаков")
             calls = msg.get("tool_calls") or []
             content = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.S).strip()
+            if not calls and not last:
+                tc = parse_text_call(content)  # вызов текстом (и у Qwen бывает, если шаблон сбился)
+                if tc:
+                    name, args = tc
+                    self.state.emit(f"Выполняю: {name}")
+                    res = call_tool(name, args)
+                    self.log.emit(f"   🔧 {name}({json.dumps(args, ensure_ascii=False)}) → {res[:120]}")
+                    msgs.append({"role": "assistant", "content": content})
+                    add_user(f"[result of {name}]\n{res}\n\nNow answer the user's question (or call another tool).")
+                    nudged = True  # инструмент уже был: «сейчас скажу» после него — не повод искать снова
+                    continue
+                if not nudged and PROMISE_RE.search(content) and len(content) < 200:
+                    # пообещал «сейчас поищу» и ничего не вызвал: подтолкнуть один раз
+                    nudged = True
+                    self.log.emit("   ↻ модель пообещала действие без вызова инструмента, прошу вызвать")
+                    msgs.append({"role": "assistant", "content": content})
+                    add_user("You did not call any tool. Do it now: call the needed tool"
+                             + ("" if native else " with the JSON format") + ", do not just promise.")
+                    continue
             if not calls:
-                return content
+                # в озвучку не должны попасть куски кода и JSON вызовов
+                clean = re.sub(r"```.*?(```|$)", " ", content, flags=re.S)
+                clean = re.sub(r"\{[^{}]*\"(tool|name)\"[^{}]*(\{[^{}]*\}[^{}]*)?\}", " ", clean)
+                return re.sub(r"\s+", " ", clean).strip() or content
+            nudged = True
             msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
             for c in calls:
                 fn = c.get("function") or {}
@@ -915,11 +1146,12 @@ class Assistant(QObject):
             return
         vol = max(0, min(150, int(self.s.get("tts_volume", 100)))) / 100.0
         x = np.clip(x * vol, -1.0, 1.0)
+        # микрофон не глушим: свою речь узнаём по словам ответа (эхо), а «стоп» и новую фразу слышим сразу
+        self.echo_stems = _stems(text) | _stems(self.s.get("wake_word") or "")
+        self.mute_pieces = False
         self.speaking = True
         try:
             dur = len(x) / sr
-            if self.listener:
-                self.listener.mute(dur + 0.6)  # не слышать самих себя
             sd.play(x, sr)
             t_end = time.time() + dur + 0.3
             while time.time() < t_end and not self.cancel.is_set():
@@ -928,12 +1160,11 @@ class Assistant(QObject):
                 sd.stop()
         finally:
             self.speaking = False
+            self.echo_until = time.time() + 1.5
 
     def stop_speech(self):
         self.cancel.set()
         sd.stop()
-        if self.listener:
-            self.listener.mute_until = time.time() + 0.3
         self.state.emit("Остановлено")
 
 

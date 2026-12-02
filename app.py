@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices
+from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices, list_vosk
 
 APP_NAME = "VoiceDetector"
 TICK_MS = 50
@@ -745,6 +745,16 @@ class MainWindow(QWidget):
         mrow.addWidget(browse)
         form.addRow("Модель:", mrow)
 
+        self.as_vosk = QComboBox()
+        self.as_vosk.setToolTip("Модель распознавания речи (Vosk) из папки models. Large точнее, но занимает "
+                                "несколько ГБ оперативки и грузится 20–60 с при включении.")
+        for p, label in list_vosk():
+            self.as_vosk.addItem(label, p.name)
+        cur = self.as_vosk.findData(self.a.get("vosk_model") or "")
+        self.as_vosk.setCurrentIndex(max(0, cur))
+        self.as_vosk.currentIndexChanged.connect(self._as_vosk_changed)
+        form.addRow("Распознавание:", self.as_vosk)
+
         self.as_ctx = QSpinBox()
         self.as_ctx.setRange(2048, 32768)
         self.as_ctx.setSingleStep(2048)
@@ -835,6 +845,13 @@ class MainWindow(QWidget):
         form.addRow("Ждать после речи:", self._as_slider(
             "send_delay", 0, 3000, 100, lambda x: f"{x / 1000:.1f} с перед отправкой модели"))
         form.addRow("Громкость голоса:", self._as_slider("tts_volume", 0, 150, 5, lambda x: f"{x} %"))
+        self.as_barge = QCheckBox("Замолкать, когда начинаю говорить")
+        self.as_barge.setToolTip("Заговорил во время ответа: озвучка обрывается, сказанное станет новой командой "
+                                 "без слова-обращения. Стоп-слова («стоп», «хватит», «молчи», «замолкни», «заткнись», "
+                                 "«не говори»…) работают всегда. Свой голос из колонок помощник отсеивает по словам ответа.")
+        self.as_barge.setChecked(bool(self.a.get("barge_in", True)))
+        self.as_barge.toggled.connect(lambda x: self._as_set("barge_in", x))
+        form.addRow("Перебивание:", self.as_barge)
         v.addLayout(form)
 
         v.addWidget(QLabel("Системный промпт:"))
@@ -901,6 +918,11 @@ class MainWindow(QWidget):
     def _as_set(self, key, val):
         self.a[key] = val
         save_settings(self.s)
+
+    def _as_vosk_changed(self, i):
+        self._as_set("vosk_model", self.as_vosk.itemData(i) or "")
+        if self.a["enabled"]:
+            self.asst.start(self._mic_index())
 
     def _as_enabled(self, v):
         self._as_set("enabled", v)
