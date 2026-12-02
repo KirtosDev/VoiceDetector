@@ -22,3 +22,7 @@ Desktop.ini
 # Настройки пользователя хранятся в %APPDATA%\VoiceDetector, но на всякий случай
 settings.json
 *.bak
+
+# Голосовой помощник: llama-server и модель Vosk качаются отдельно (см. README)
+bin/
+models/

@@ -1,6 +1,7 @@
 """VoiceDetector: предупреждает, если ты говоришь в микрофон слишком громко.
 Плюс напоминалки (зарядка и т.п.) с крупной плашкой на экране."""
 import copy
+import ctypes
 import json
 import os
 import sys
@@ -8,16 +9,19 @@ import threading
 import time
 import winreg
 import winsound
+from ctypes import wintypes
 
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QDir, QLockFile, QPropertyAnimation, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
+
+from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices
 
 APP_NAME = "VoiceDetector"
 TICK_MS = 50
@@ -39,7 +43,11 @@ DEFAULTS = {
     "scream_threshold": -15,  # дБ, порог крика (выше обычного порога)
     "scream_count": 0,  # счётчик криков
     "reminders": [],    # список напоминаний (см. REM_DEFAULT)
+    "presence": False,  # имитация присутствия (анти-AFK для Discord и т.п.)
+    "presence_idle": 3, # минут бездействия, после которых шевелим мышь
 }
+
+PRESENCE_IDLE_MIN, PRESENCE_IDLE_MAX = 1, 9  # Discord уводит в AFK обычно через 5-10 мин
 
 REM_INTERVAL_MIN, REM_INTERVAL_MAX = 10, 300  # шаг напоминания, минуты (10 мин … 5 ч)
 REM_ONCE_MIN = 1                              # одноразовый будильник: от 1 минуты
@@ -64,6 +72,9 @@ def load_settings():
             s.update(json.load(f))
     except Exception:
         pass
+    a = dict(ASSIST_DEFAULT)
+    a.update(s.get("assistant") or {})
+    s["assistant"] = a
     return s
 
 
@@ -95,6 +106,68 @@ def set_autostart(on):
                     winreg.DeleteValue(k, APP_NAME)
                 except FileNotFoundError:
                     pass
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- присутствие
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUTUNION(ctypes.Union):
+    # клавиатурная часть нужна только для правильного размера структуры INPUT
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def system_idle_sec():
+    """Сколько секунд не было ввода с клавиатуры/мыши во всей системе."""
+    lii = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO), 0)
+    if not _user32.GetLastInputInfo(ctypes.byref(lii)):
+        return 0.0
+    now = _kernel32.GetTickCount() & 0xFFFFFFFF
+    return ((now - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def nudge_mouse():
+    """Сдвиг мыши на 1 px и обратно: курсор на месте, а система (и Discord) видит ввод."""
+    arr = (_INPUT * 2)()
+    for i, d in enumerate((1, -1)):
+        arr[i].type = INPUT_MOUSE
+        arr[i].u.mi = _MOUSEINPUT(d, 0, 0, MOUSEEVENTF_MOVE, 0, 0)
+    return _user32.SendInput(2, arr, ctypes.sizeof(_INPUT)) == 2
+
+
+def keep_awake(on):
+    """Не давать гаснуть экрану и засыпать ПК: на экране блокировки имитация ввода не работает."""
+    flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0)
+    try:
+        _kernel32.SetThreadExecutionState(flags)
     except Exception:
         pass
 
@@ -532,6 +605,8 @@ class MainWindow(QWidget):
         lay = QVBoxLayout(voice_page)
         tabs.addTab(voice_page, "Громкость")
         tabs.addTab(self._build_reminders_tab(), "Напоминания")
+        tabs.addTab(self._build_presence_tab(), "Присутствие")
+        tabs.addTab(self._build_assistant_tab(), "Помощник")
 
         self.enabled = QCheckBox("Включено")
         self.enabled.setChecked(self.s["enabled"])
@@ -630,6 +705,282 @@ class MainWindow(QWidget):
         self.rem_timer = QTimer(self)
         self.rem_timer.timeout.connect(self._rem_tick)
         self.rem_timer.start(1000)
+
+        # таймер присутствия должен существовать до _on_presence (он его запускает)
+        self.pres_timer = QTimer(self)
+        self.pres_timer.timeout.connect(self._pres_tick)
+        self._on_presence(self.pres_chk.isChecked())
+
+        self.as_timer = QTimer(self)
+        self.as_timer.timeout.connect(self.asst.idle_check)
+        self.as_timer.start(30000)
+        if self.a["enabled"]:
+            self.asst.start(self._mic_index())
+
+    # ---- голосовой помощник
+    def _build_assistant_tab(self):
+        self.a = self.s["assistant"]
+        self.asst = Assistant(self.a, lambda: save_settings(self.s), SETTINGS_DIR)
+        page = QWidget()
+        v = QVBoxLayout(page)
+
+        self.as_chk = QCheckBox("Включить помощника (слушать слово-активацию)")
+        self.as_chk.setChecked(bool(self.a["enabled"]))
+        self.as_chk.toggled.connect(self._as_enabled)
+        v.addWidget(self.as_chk)
+
+        form = QFormLayout()
+        self.as_wake = QLineEdit(self.a["wake_word"])
+        self.as_wake.editingFinished.connect(self._as_wake)
+        form.addRow("Слово-активация:", self.as_wake)
+
+        mrow = QHBoxLayout()
+        self.as_model = QComboBox()
+        self.as_model.setMinimumWidth(260)
+        self._as_fill_models()
+        self.as_model.currentIndexChanged.connect(self._as_model_changed)
+        mrow.addWidget(self.as_model, 1)
+        browse = QPushButton("Обзор…")
+        browse.clicked.connect(self._as_browse)
+        mrow.addWidget(browse)
+        form.addRow("Модель:", mrow)
+
+        self.as_ctx = QSpinBox()
+        self.as_ctx.setRange(2048, 32768)
+        self.as_ctx.setSingleStep(2048)
+        self.as_ctx.setSuffix(" токенов")
+        self.as_ctx.setValue(int(self.a["ctx"]))
+        self.as_ctx.editingFinished.connect(self._as_ctx)
+        form.addRow("Контекст:", self.as_ctx)
+
+        self.as_hist = QSpinBox()
+        self.as_hist.setRange(0, 50)
+        self.as_hist.setSuffix(" обменов")
+        self.as_hist.setValue(int(self.a["history"]))
+        self.as_hist.valueChanged.connect(lambda x: self._as_set("history", x))
+        form.addRow("Помнить:", self.as_hist)
+
+        self.as_idle = QSpinBox()
+        self.as_idle.setRange(0, 240)
+        self.as_idle.setSuffix(" мин (0 = никогда)")
+        self.as_idle.setValue(int(self.a["idle_unload"]))
+        self.as_idle.valueChanged.connect(lambda x: self._as_set("idle_unload", x))
+        form.addRow("Выгружать при простое:", self.as_idle)
+
+        vrow = QHBoxLayout()
+        self.as_voice = QComboBox()
+        voices = list_voices()
+        self.as_voice.addItem("(русский по умолчанию)", "")
+        for d in voices:
+            self.as_voice.addItem(d, d)
+        i = self.as_voice.findData(self.a["voice"])
+        self.as_voice.setCurrentIndex(max(0, i))
+        self.as_voice.currentIndexChanged.connect(lambda _: self._as_set("voice", self.as_voice.currentData()))
+        vrow.addWidget(self.as_voice, 1)
+        self.as_rate = QSpinBox()
+        self.as_rate.setRange(-10, 10)
+        self.as_rate.setPrefix("скорость ")
+        self.as_rate.setValue(int(self.a["rate"]))
+        self.as_rate.valueChanged.connect(lambda x: self._as_set("rate", x))
+        vrow.addWidget(self.as_rate)
+        form.addRow("Голос:", vrow)
+
+        form.addRow("Чувствительность:", self._as_slider(
+            "mic_sens", 0, 100, 5, lambda x: f"{x} %  (порог {gate_db(x):.0f} дБ; ниже — громче говорить)"))
+        form.addRow("Ждать после речи:", self._as_slider(
+            "send_delay", 0, 3000, 100, lambda x: f"{x / 1000:.1f} с перед отправкой модели"))
+        form.addRow("Громкость голоса:", self._as_slider("tts_volume", 0, 150, 5, lambda x: f"{x} %"))
+        v.addLayout(form)
+
+        v.addWidget(QLabel("Системный промпт:"))
+        self.as_prompt = QPlainTextEdit(self.a["system_prompt"])
+        self.as_prompt.setFixedHeight(70)
+        self.as_prompt.textChanged.connect(lambda: self._as_set("system_prompt", self.as_prompt.toPlainText()))
+        v.addWidget(self.as_prompt)
+
+        self.as_state = QLabel("Выключен")
+        self.as_state.setStyleSheet("font-weight:bold")
+        self.as_state.setWordWrap(True)
+        v.addWidget(self.as_state)
+
+        self.as_log = QPlainTextEdit()
+        self.as_log.setReadOnly(True)
+        self.as_log.setMaximumBlockCount(500)
+        v.addWidget(self.as_log, 1)
+
+        qrow = QHBoxLayout()
+        self.as_input = QLineEdit()
+        self.as_input.setPlaceholderText("Спросить текстом (ответ тоже озвучится)…")
+        self.as_input.returnPressed.connect(self._as_ask_text)
+        qrow.addWidget(self.as_input, 1)
+        b_stop = QPushButton("Стоп")
+        b_stop.clicked.connect(self.asst.stop_speech)
+        qrow.addWidget(b_stop)
+        b_clear = QPushButton("Забыть разговор")
+        b_clear.clicked.connect(self._as_clear)
+        qrow.addWidget(b_clear)
+        v.addLayout(qrow)
+
+        self.asst.log.connect(self.as_log.appendPlainText)
+        self.asst.state.connect(self.as_state.setText)
+        return page
+
+    def _as_slider(self, key, lo, hi, step, fmt):
+        """Ползунок настройки помощника с подписью значения; сохраняется сразу."""
+        box = QHBoxLayout()
+        sl = QSlider(Qt.Horizontal)
+        sl.setRange(lo, hi)
+        sl.setSingleStep(step)
+        sl.setPageStep(step * 2)
+        sl.setValue(int(self.a[key]))
+        lbl = QLabel(fmt(sl.value()))
+        lbl.setMinimumWidth(150)
+
+        def changed(x):
+            lbl.setText(fmt(x))
+            self._as_set(key, x)
+        sl.valueChanged.connect(changed)
+        box.addWidget(sl, 1)
+        box.addWidget(lbl)
+        return box
+
+    def _mic_index(self):
+        devs = list_input_devices()
+        idx = next((i for i, n in devs if n == self.s["device"]), None)
+        if idx is None:
+            idx = sd.default.device[0]
+            if idx is None or idx < 0:
+                idx = devs[0][0] if devs else None
+        return idx
+
+    def _as_set(self, key, val):
+        self.a[key] = val
+        save_settings(self.s)
+
+    def _as_enabled(self, v):
+        self._as_set("enabled", v)
+        if v:
+            self.asst.start(self._mic_index())
+        else:
+            self.asst.shutdown()
+            self.as_state.setText("Выключен, модель выгружена")
+
+    def _as_wake(self):
+        w = self.as_wake.text().strip().lower()
+        if w and w != self.a["wake_word"]:
+            self._as_set("wake_word", w)
+
+    def _as_fill_models(self):
+        self.as_model.blockSignals(True)
+        self.as_model.clear()
+        cur = self.a["model_path"]
+        root = os.path.dirname(os.path.dirname(cur)) if cur else ""
+        items = list_ggufs(root) if root and os.path.isdir(root) else []
+        if cur and all(p != cur for p, _ in items):
+            items.insert(0, (cur, os.path.basename(cur)))
+        for p, label in items:
+            self.as_model.addItem(label, p)
+            self.as_model.setItemData(self.as_model.count() - 1, p, Qt.ToolTipRole)
+        self.as_model.setCurrentIndex(max(0, self.as_model.findData(cur)))
+        self.as_model.blockSignals(False)
+
+    def _as_model_changed(self, _):
+        p = self.as_model.currentData()
+        if p and p != self.a["model_path"]:
+            self._as_set("model_path", p)
+            self.as_log.appendPlainText(f"Модель: {os.path.basename(p)}")
+            self.asst.restart_model()
+
+    def _as_browse(self):
+        start = os.path.dirname(self.a["model_path"]) if self.a["model_path"] else ""
+        p, _ = QFileDialog.getOpenFileName(self, "Файл модели GGUF", start, "GGUF (*.gguf)")
+        if p:
+            p = os.path.normpath(p)
+            self._as_set("model_path", p)
+            self._as_fill_models()
+            self.asst.restart_model()
+
+    def _as_ctx(self):
+        v = self.as_ctx.value()
+        if v != int(self.a["ctx"]):
+            self._as_set("ctx", v)
+            self.asst.restart_model()
+
+    def _as_ask_text(self):
+        t = self.as_input.text().strip()
+        if t:
+            self.as_input.clear()
+            self.asst.ask(t)
+
+    def _as_clear(self):
+        self.asst.clear_history()
+        self.as_log.appendPlainText("— разговор забыт —")
+
+    # ---- присутствие (анти-AFK)
+    def _build_presence_tab(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        info = QLabel(
+            "Имитирует твоё присутствие за компьютером, чтобы Discord не считал тебя "
+            "отошедшим и не перекидывал в AFK-канал.\n\n"
+            "Когда ввода нет дольше заданного времени, программа незаметно сдвигает мышь "
+            "на 1 пиксель и сразу возвращает обратно. Пока ты сам работаешь, она ничего не делает. "
+            "Ещё не даёт экрану погаснуть и ПК уснуть."
+        )
+        info.setWordWrap(True)
+        v.addWidget(info)
+
+        self.pres_chk = QCheckBox("Имитировать присутствие")
+        self.pres_chk.setChecked(bool(self.s["presence"]))
+        self.pres_chk.toggled.connect(self._on_presence)
+        v.addWidget(self.pres_chk)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Шевелить мышь после бездействия:"))
+        self.pres_idle = QSpinBox()
+        self.pres_idle.setRange(PRESENCE_IDLE_MIN, PRESENCE_IDLE_MAX)
+        self.pres_idle.setSuffix(" мин")
+        self.pres_idle.setValue(int(self.s["presence_idle"]))
+        self.pres_idle.valueChanged.connect(self._on_presence_idle)
+        row.addWidget(self.pres_idle)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        self.pres_status = QLabel("")
+        self.pres_status.setStyleSheet("color:#999")
+        self.pres_status.setWordWrap(True)
+        v.addWidget(self.pres_status)
+        v.addStretch(1)
+        self.pres_count = 0
+        return page
+
+    def _on_presence(self, v):
+        self.s["presence"] = v
+        save_settings(self.s)
+        if hasattr(self, "a_presence") and self.a_presence.isChecked() != v:
+            self.a_presence.setChecked(v)
+        keep_awake(v)
+        if v:
+            self.pres_timer.start(15000)
+            self._pres_tick()
+        else:
+            self.pres_timer.stop()
+            self.pres_status.setText("Выключено.")
+
+    def _on_presence_idle(self, v):
+        self.s["presence_idle"] = v
+        save_settings(self.s)
+
+    def _pres_tick(self):
+        idle = system_idle_sec()
+        if idle >= self.s["presence_idle"] * 60:
+            if nudge_mouse():
+                self.pres_count += 1
+            keep_awake(True)  # продлеваем на всякий случай
+        self.pres_status.setText(
+            f"Работает. Бездействие сейчас: {int(idle // 60)} мин {int(idle % 60)} с. "
+            f"Имитаций ввода за сеанс: {self.pres_count}."
+        )
 
     # ---- напоминания
     def _build_reminders_tab(self):
@@ -754,10 +1105,15 @@ class MainWindow(QWidget):
         self.a_pause = QAction("Пауза", self)
         self.a_pause.setCheckable(True)
         self.a_pause.toggled.connect(lambda v: self.enabled.setChecked(not v))
+        self.a_presence = QAction("Имитировать присутствие", self)
+        self.a_presence.setCheckable(True)
+        self.a_presence.setChecked(bool(self.s["presence"]))
+        self.a_presence.toggled.connect(lambda v: self.pres_chk.setChecked(v))
         a_exit = QAction("Выход", self)
         a_exit.triggered.connect(self.quit_app)
         menu.addAction(a_open)
         menu.addAction(self.a_pause)
+        menu.addAction(self.a_presence)
         menu.addSeparator()
         menu.addAction(a_exit)
         self._menu = menu
@@ -773,6 +1129,9 @@ class MainWindow(QWidget):
         self.activateWindow()
 
     def quit_app(self):
+        self.pres_timer.stop()
+        keep_awake(False)
+        self.asst.shutdown()
         self.audio.stop()
         self.overlay.hide()
         self.rem_overlay.close_all()
@@ -806,6 +1165,8 @@ class MainWindow(QWidget):
         self.s["device"] = self.combo.currentData() or ""
         save_settings(self.s)
         self.audio.start(self.s["device"])
+        if self.a["enabled"]:  # помощник слушает тот же микрофон
+            self.asst.start(self._mic_index())
 
     def _on_enabled(self, v):
         self.s["enabled"] = v
