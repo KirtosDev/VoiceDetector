@@ -3,3 +3,5 @@ sounddevice
 numpy
 vosk
 comtypes
+# мини-браузер для поиска помощника (Chromium); без него поиск идёт через Bing без окна
+PySide6-WebEngine

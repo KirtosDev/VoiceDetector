@@ -4,6 +4,7 @@ import copy
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -21,7 +22,14 @@ from PySide6.QtWidgets import (
     QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
 
+import assistant as AS
 from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices, list_vosk
+from hotkeys import InputHook, binding_text
+
+try:  # мини-браузер для поиска; Qt WebEngine нужно импортировать до создания QApplication
+    import browser as BR
+except Exception:  # нет пакета PySide6-WebEngine — поиск без окна (Bing)
+    BR = None
 
 APP_NAME = "VoiceDetector"
 TICK_MS = 50
@@ -182,6 +190,9 @@ def list_input_devices():
         hostapi = None
     out = []
     for i, d in enumerate(sd.query_devices()):
+        if re.match(r"(Переназначение звуковых|Microsoft Sound Mapper|Основной драйвер записи|Primary Sound)",
+                    d["name"]):
+            continue  # служебное устройство MME = «по умолчанию Windows», для него есть отдельный пункт
         if d["max_input_channels"] > 0 and (hostapi is None or d["hostapi"] == hostapi):
             out.append((i, d["name"]))
     return out
@@ -614,10 +625,16 @@ class MainWindow(QWidget):
         lay.addWidget(self.enabled)
 
         lay.addWidget(QLabel("Микрофон:"))
+        mrow = QHBoxLayout()
         self.combo = QComboBox()
         self._fill_devices()
         self.combo.currentIndexChanged.connect(self._on_device)
-        lay.addWidget(self.combo)
+        mrow.addWidget(self.combo, 1)
+        b_ref = QPushButton("Обновить")
+        b_ref.setToolTip("Заново найти микрофоны (если подключил или отключил устройство)")
+        b_ref.clicked.connect(self._refresh_mics)
+        mrow.addWidget(b_ref)
+        lay.addLayout(mrow)
 
         lay.addWidget(QLabel("Текущая громкость (белая черта — порог):"))
         self.meter = Meter()
@@ -697,10 +714,10 @@ class MainWindow(QWidget):
 
         self._make_tray()
 
-        self.audio.start(self.s["device"])
+        # микрофон и цикл 20 раз/с — только пока нужны (контроль включён, калибровка или открыто окно)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
-        self.timer.start(TICK_MS)
+        self._monitor_sync()
 
         self.rem_timer = QTimer(self)
         self.rem_timer.timeout.connect(self._rem_tick)
@@ -716,6 +733,7 @@ class MainWindow(QWidget):
         self.as_timer.start(30000)
         if self.a["enabled"]:
             self.asst.start(self._mic_index())
+        self._hook_sync()
 
     # ---- голосовой помощник
     def _build_assistant_tab(self):
@@ -729,10 +747,62 @@ class MainWindow(QWidget):
         self.as_chk.toggled.connect(self._as_enabled)
         v.addWidget(self.as_chk)
 
+        self.as_ready = QLabel(self.asst.ready_text())
+        self.as_ready.setStyleSheet("padding:6px; border:1px solid palette(mid); border-radius:4px")
+        self.as_ready.setWordWrap(True)
+        v.addWidget(self.as_ready)
+        self.asst.ready.connect(self.as_ready.setText)
+
         form = QFormLayout()
+        self.as_mode = QComboBox()
+        for label, mode in (("Слово-активация", "wake"), ("Кнопка: зажал — говоришь, отпустил — отправил", "ptt"),
+                            ("Слово и кнопка", "both")):
+            self.as_mode.addItem(label, mode)
+        self.as_mode.setCurrentIndex(max(0, self.as_mode.findData(self.a.get("activation", "wake"))))
+        self.as_mode.setToolTip("«Кнопка»: распознавание спит, пока кнопка не зажата (экономит батарею); "
+                                "прервать ответ — нажать кнопку.")
+        self.as_mode.currentIndexChanged.connect(self._as_mode_changed)
+        form.addRow("Активация:", self.as_mode)
+
         self.as_wake = QLineEdit(self.a["wake_word"])
         self.as_wake.editingFinished.connect(self._as_wake)
         form.addRow("Слово-активация:", self.as_wake)
+
+        krow = QHBoxLayout()
+        self.as_key = QLabel(binding_text(self.a.get("ptt_key")))
+        self.as_key.setStyleSheet("font-weight:bold")
+        krow.addWidget(self.as_key, 1)
+        self.as_key_set = QPushButton("Назначить…")
+        self.as_key_set.setToolTip("Нажми кнопку мыши (боковую или колесо) или сочетание клавиш. Esc — отмена")
+        self.as_key_set.clicked.connect(self._as_key_capture)
+        krow.addWidget(self.as_key_set)
+        b_kclr = QPushButton("Сбросить")
+        b_kclr.clicked.connect(lambda: self._as_key_captured(None, clear=True))
+        krow.addWidget(b_kclr)
+        form.addRow("Кнопка:", krow)
+        self.as_key_block = QCheckBox("Не передавать кнопку другим программам (например, «назад» в браузере)")
+        self.as_key_block.setChecked(bool(self.a.get("ptt_block", True)))
+        self.as_key_block.toggled.connect(self._as_key_block)
+        form.addRow("", self.as_key_block)
+
+        self.hook = InputHook()
+        self.hook.binding = self.a.get("ptt_key")
+        self.hook.block = bool(self.a.get("ptt_block", True))
+        self.hook.pressed.connect(self.asst.ptt_down)
+        self.hook.released.connect(self.asst.ptt_up)
+        self.hook.captured.connect(self._as_key_captured)
+
+        self.as_follow = QSpinBox()
+        self.as_follow.setRange(0, 600)
+        self.as_follow.setSingleStep(10)
+        self.as_follow.setSuffix(" с")
+        self.as_follow.setSpecialValueText("выкл — каждый раз со словом")
+        self.as_follow.setToolTip("После ответа помощник столько секунд слушает без слова-обращения: уточнения "
+                                  "и ответы на его вопросы идут как продолжение разговора. Каждый ответ продлевает "
+                                  "окно. «Стоп», «хватит», «молчи»… заканчивают разговор сразу.")
+        self.as_follow.setValue(int(self.a.get("follow_up", 60)))
+        self.as_follow.valueChanged.connect(lambda x: self._as_set("follow_up", x))
+        form.addRow("Разговор без слова:", self.as_follow)
 
         mrow = QHBoxLayout()
         self.as_model = QComboBox()
@@ -746,14 +816,28 @@ class MainWindow(QWidget):
         form.addRow("Модель:", mrow)
 
         self.as_vosk = QComboBox()
-        self.as_vosk.setToolTip("Модель распознавания речи (Vosk) из папки models. Large точнее, но занимает "
-                                "несколько ГБ оперативки и грузится 20–60 с при включении.")
+        self.as_vosk.setToolTip("Модель распознавания речи (Vosk) из папки models. Large быстрая — та же большая "
+                                "модель без дорасчёта RNNLM: почти та же точность, грузится ~20 с. Полная чуть "
+                                "точнее, но грузится минутами и занимает вдвое больше памяти.")
         for p, label in list_vosk():
             self.as_vosk.addItem(label, p.name)
         cur = self.as_vosk.findData(self.a.get("vosk_model") or "")
         self.as_vosk.setCurrentIndex(max(0, cur))
         self.as_vosk.currentIndexChanged.connect(self._as_vosk_changed)
         form.addRow("Распознавание:", self.as_vosk)
+
+        microw = QHBoxLayout()
+        self.as_mic = QComboBox()
+        self.as_mic.setToolTip("Какой микрофон слушает помощник. «Как у контроля громкости» — тот, что выбран на "
+                               "вкладке громкости; «По умолчанию Windows» — устройство записи по умолчанию.")
+        self._fill_as_mics()
+        self.as_mic.currentIndexChanged.connect(self._as_mic_changed)
+        microw.addWidget(self.as_mic, 1)
+        b_mref = QPushButton("Обновить")
+        b_mref.setToolTip("Заново найти микрофоны (если подключил или отключил устройство)")
+        b_mref.clicked.connect(self._refresh_mics)
+        microw.addWidget(b_mref)
+        form.addRow("Микрофон:", microw)
 
         self.as_ctx = QSpinBox()
         self.as_ctx.setRange(2048, 32768)
@@ -796,6 +880,45 @@ class MainWindow(QWidget):
         lrow.addWidget(self.as_maxtok)
         lrow.addStretch(1)
         form.addRow("Лимиты:", lrow)
+
+        # поиск в интернете: мини-браузер на Chromium с выбором поисковика или Bing без окна
+        srow = QHBoxLayout()
+        self.as_search = QComboBox()
+        if BR is not None:
+            for key, e in BR.ENGINES.items():
+                self.as_search.addItem(f"{e['label']} — мини-браузер", key)
+        self.as_search.addItem(AS.SEARCH_LABELS["bing_http"], "bing_http")
+        cur = self.a.get("search", "google") if BR is not None else "bing_http"
+        self.as_search.setCurrentIndex(max(0, self.as_search.findData(cur)))
+        self.as_search.setToolTip("Мини-браузер ищет как обычный пользователь (куки, вход, регион). Если поисковик "
+                                  "попросит проверку, окно выйдет вперёд, а помощник скажет её пройти; ответ на "
+                                  "этот вопрос придёт из Bing.")
+        self.as_search.currentIndexChanged.connect(
+            lambda i: self._as_set("search", self.as_search.itemData(i)))
+        srow.addWidget(self.as_search, 1)
+        self.as_bshow = QCheckBox("Показывать окно")
+        self.as_bshow.setToolTip("Во время поиска показывать маленькое окно браузера (без перехвата фокуса)")
+        self.as_bshow.setChecked(bool(self.a.get("browser_show", True)))
+        self.as_bshow.toggled.connect(self._as_bshow)
+        srow.addWidget(self.as_bshow)
+        b_open = QPushButton("Открыть браузер")
+        b_open.setToolTip("Открыть мини-браузер: пройти проверку, войти в аккаунт поисковика, посмотреть поиск")
+        b_open.clicked.connect(lambda: self.browser and self.browser.open(self.a.get("search", "google")))
+        srow.addWidget(b_open)
+        if BR is None:
+            self.as_bshow.setEnabled(False)
+            b_open.setEnabled(False)
+            self.as_search.setToolTip("Мини-браузер недоступен: нет пакета PySide6-WebEngine")
+        form.addRow("Поиск:", srow)
+
+        self.browser = None
+        if BR is not None:
+            self.browser = BR.MiniBrowser(os.path.join(SETTINGS_DIR, "browser"))
+            self.browser.show_on_search = bool(self.a.get("browser_show", True))
+            self.browser.notice.connect(self.asst.log.emit)
+            self.browser.notice.connect(lambda m: self.tray.showMessage("VoiceDetector", m,
+                                                                        QSystemTrayIcon.Warning, 8000))
+            AS.BROWSER = self.browser
 
         rrow = QHBoxLayout()
         self.as_think = QCheckBox("Рассуждать")
@@ -907,17 +1030,94 @@ class MainWindow(QWidget):
         return box
 
     def _mic_index(self):
-        devs = list_input_devices()
-        idx = next((i for i, n in devs if n == self.s["device"]), None)
-        if idx is None:
-            idx = sd.default.device[0]
-            if idx is None or idx < 0:
-                idx = devs[0][0] if devs else None
-        return idx
+        """Имя микрофона помощника для процесса распознавания ("" — по умолчанию Windows)."""
+        m = self.a.get("mic", "@same")
+        return self.s["device"] if m == "@same" else m
+
+    def _fill_as_mics(self):
+        self.as_mic.blockSignals(True)
+        self.as_mic.clear()
+        self.as_mic.addItem("Как у контроля громкости", "@same")
+        self.as_mic.addItem("По умолчанию Windows", "")
+        try:
+            devs = list_input_devices()
+        except Exception:
+            devs = []
+        for _, name in devs:
+            self.as_mic.addItem(name, name)
+        cur = self.a.get("mic", "@same")
+        i = self.as_mic.findData(cur)
+        if i < 0:  # выбранный микрофон сейчас не подключён: показываем его, при старте возьмётся по умолчанию
+            self.as_mic.addItem(f"{cur} (не подключён)", cur)
+            i = self.as_mic.count() - 1
+        self.as_mic.setCurrentIndex(i)
+        self.as_mic.blockSignals(False)
+
+    def _as_mic_changed(self, i):
+        self._as_set("mic", self.as_mic.itemData(i))
+        if self.a["enabled"]:
+            self.asst.start(self._mic_index())
+
+    def _refresh_mics(self):
+        """Заново опросить устройства (подключили или отключили микрофон): PortAudio помнит список со старта."""
+        self.audio.stop()
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
+        self._fill_devices()
+        self._fill_as_mics()
+        self._monitor_sync()
+        if self.a["enabled"]:
+            self.asst.start(self._mic_index())
 
     def _as_set(self, key, val):
         self.a[key] = val
         save_settings(self.s)
+
+    # ---- кнопка «зажал — говоришь»
+    def _hook_sync(self):
+        """Перехват мыши и клавиатуры работает, только когда нужен: помощник включён, кнопка назначена и режим
+        с кнопкой, либо идёт назначение кнопки."""
+        need = self.hook.capturing or (self.a["enabled"] and self.a.get("ptt_key")
+                                       and self.a.get("activation", "wake") != "wake")
+        if need:
+            self.hook.start()
+        else:
+            self.hook.stop()
+
+    def _as_mode_changed(self, i):
+        mode = self.as_mode.itemData(i)
+        self._as_set("activation", mode)
+        self.asst.set_activation(mode)
+        if mode != "wake" and not self.a.get("ptt_key"):
+            self.as_state.setText("Назначь кнопку: «Назначить…» и нажми кнопку мыши или сочетание клавиш")
+        self._hook_sync()
+
+    def _as_key_capture(self):
+        self.hook.capturing = True
+        self.as_key.setText("Нажми кнопку мыши или сочетание клавиш… (Esc — отмена)")
+        self.as_key_set.setEnabled(False)
+        self._hook_sync()
+
+    def _as_key_captured(self, b, clear=False):
+        self.hook.capturing = False
+        self.as_key_set.setEnabled(True)
+        if b is not None or clear:
+            self._as_set("ptt_key", b)
+            self.hook.binding = b
+        self.as_key.setText(binding_text(self.a.get("ptt_key")))
+        self._hook_sync()
+
+    def _as_key_block(self, v):
+        self._as_set("ptt_block", v)
+        self.hook.block = v
+
+    def _as_bshow(self, v):
+        self._as_set("browser_show", v)
+        if self.browser:
+            self.browser.show_on_search = v
 
     def _as_vosk_changed(self, i):
         self._as_set("vosk_model", self.as_vosk.itemData(i) or "")
@@ -930,7 +1130,10 @@ class MainWindow(QWidget):
             self.asst.start(self._mic_index())
         else:
             self.asst.shutdown()
+            if self.browser:
+                self.browser.unload()  # процессы Chromium тоже закрыть
             self.as_state.setText("Выключен, модель выгружена")
+        self._hook_sync()
 
     def _as_wake(self):
         w = self.as_wake.text().strip().lower()
@@ -1189,16 +1392,56 @@ class MainWindow(QWidget):
             lambda r: self.show_window() if r == QSystemTrayIcon.Trigger else None
         )
         self.tray.show()
+        self.asst.ready.connect(self._tray_ready)
+        self.asst.all_ready.connect(lambda: self.tray.showMessage(
+            "Помощник готов", f"Распознавание и модель загружены. Скажи «{self.a['wake_word']}» и вопрос.",
+            QSystemTrayIcon.Information, 4000))
+        self._tray_ready(self.asst.ready_text())
+
+    def _tray_ready(self, text):
+        """Подсказка иконки трея: состояние помощника (в Windows не длиннее 127 символов)."""
+        if not self.a.get("enabled"):
+            self.tray.setToolTip("VoiceDetector")
+            return
+        s, l = self.asst.stt[0], self.asst.llm[0]
+        short = {"loading": "загружается", "ready": "готово", "unloaded": "выгружена", "error": "ошибка",
+                 "off": "выкл"}
+        self.tray.setToolTip(f"VoiceDetector\nРаспознавание: {short.get(s, s)}\nМодель: {short.get(l, l)}")
 
     def show_window(self):
         self.show()
         self.raise_()
         self.activateWindow()
 
+    def _monitor_sync(self):
+        """Монитор громкости работает, только когда нужен: на паузе и со скрытым окном микрофон закрыт."""
+        if not hasattr(self, "timer"):
+            return
+        if self.s["enabled"] or self.cal is not None or self.isVisible():
+            if self.audio.stream is None:
+                self.audio.start(self.s["device"])
+            if not self.timer.isActive():
+                self.timer.start(TICK_MS)
+        else:
+            self.timer.stop()
+            self.audio.stop()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._monitor_sync()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._monitor_sync()
+
     def quit_app(self):
         self.pres_timer.stop()
         keep_awake(False)
-        self.asst.shutdown()
+        self.hook.capturing = False
+        self.hook.stop()
+        if self.browser:
+            self.browser.unload()
+        self.asst.shutdown(wait=True)
         self.audio.stop()
         self.overlay.hide()
         self.rem_overlay.close_all()
@@ -1221,18 +1464,23 @@ class MainWindow(QWidget):
             devs = list_input_devices()
         except Exception:
             devs = []
+        self.combo.addItem("По умолчанию Windows", "")
         for _, name in devs:
             self.combo.addItem(name, name)
-        i = self.combo.findData(self.s["device"])
-        if i >= 0:
-            self.combo.setCurrentIndex(i)
+        cur = self.s["device"]
+        i = self.combo.findData(cur)
+        if i < 0 and cur:
+            self.combo.addItem(f"{cur} (не подключён)", cur)
+            i = self.combo.count() - 1
+        self.combo.setCurrentIndex(max(0, i))
         self.combo.blockSignals(False)
 
     def _on_device(self, _):
         self.s["device"] = self.combo.currentData() or ""
         save_settings(self.s)
-        self.audio.start(self.s["device"])
-        if self.a["enabled"]:  # помощник слушает тот же микрофон
+        self.audio.stop()
+        self._monitor_sync()
+        if self.a["enabled"] and self.a.get("mic", "@same") == "@same":  # помощник слушает тот же микрофон
             self.asst.start(self._mic_index())
 
     def _on_enabled(self, v):
@@ -1244,6 +1492,7 @@ class MainWindow(QWidget):
         if not v:
             self.over_ms = 0
             self.overlay.hide_overlay()
+        self._monitor_sync()
 
     def _on_thr(self, v):
         self.s["threshold"] = v
@@ -1296,6 +1545,7 @@ class MainWindow(QWidget):
             return
         self.overlay.hide_overlay()
         self.cal = {"phase": "quiet", "t0": time.time(), "quiet": [], "talk": []}
+        self._monitor_sync()
 
     def _cal_step(self, level):
         c = self.cal
@@ -1316,6 +1566,7 @@ class MainWindow(QWidget):
                 self.thr_sl.setValue(thr)
                 self.cal = None
                 self.cal_btn.setText("Калибровка порога")
+                self._monitor_sync()
 
     # ---- основной цикл
     def _tick(self):
@@ -1327,9 +1578,10 @@ class MainWindow(QWidget):
         thr = self.s["threshold"]
 
         scr = self.s["scream_threshold"]
-        self.meter.set_values(self.smooth, thr, scr)
-        self.level_lbl.setText(f"{self.smooth:.0f} дБ")
-        self.status.setText(f"Ошибка микрофона: {self.audio.error}" if self.audio.error else "")
+        if self.isVisible():  # окно в трее — не перерисовывать шкалу 20 раз в секунду
+            self.meter.set_values(self.smooth, thr, scr)
+            self.level_lbl.setText(f"{self.smooth:.0f} дБ")
+            self.status.setText(f"Ошибка микрофона: {self.audio.error}" if self.audio.error else "")
 
         if self.cal is not None:
             self._cal_step(self.smooth)
