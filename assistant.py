@@ -488,9 +488,21 @@ TOOLS = [
         "user names that browser; otherwise use browser_open.", {"query": {"type": "string"}}, ["query"]),
     _fn("open_folder", "Open a folder in File Explorer. Known names: desktop, downloads, documents, pictures, "
         "music, videos, or a full path.", {"path": {"type": "string"}}, ["path"]),
-    _fn("media", "Media and volume keys: play_pause, next, prev, stop, volume_up, volume_down, mute.",
+    _fn("media", "Media and volume keys: play_pause (пауза / продолжи), next, prev (трек), stop, seek_forward / "
+        "seek_back (перемотай вперёд / назад, pass seconds, default 10), volume_up, volume_down (громче / тише), "
+        "mute (выключи / включи звук).",
         {"action": {"type": "string",
-                    "enum": ["play_pause", "next", "prev", "stop", "volume_up", "volume_down", "mute"]}},
+                    "enum": ["play_pause", "next", "prev", "stop", "seek_forward", "seek_back", "volume_up",
+                             "volume_down", "mute"]},
+         "seconds": {"type": "integer", "description": "how far to seek, seconds (only for seek_*)"}},
+        ["action"]),
+    _fn("system", "Computer controls: volume_set (громкость N%, pass value), mic_off / mic_on (микрофон), "
+        "wifi_off / wifi_on, brightness_up / brightness_down / brightness_set (яркость, value in %), "
+        "screen_off / screen_on (экран). After mic_off you cannot hear voice until the user turns it back on.",
+        {"action": {"type": "string",
+                    "enum": ["volume_set", "mic_off", "mic_on", "wifi_off", "wifi_on", "brightness_up",
+                             "brightness_down", "brightness_set", "screen_off", "screen_on"]},
+         "value": {"type": "integer", "description": "percent 0-100 for volume_set and brightness_set"}},
         ["action"]),
 ]
 
@@ -812,8 +824,155 @@ _VK = {"play_pause": 0xB3, "next": 0xB0, "prev": 0xB1, "stop": 0xB2, "volume_up"
        "mute": 0xAD}
 
 
+def _ps(script, timeout=20):
+    """Скрипт PowerShell без окна. Через него WinRT (медиапанель, радио) и WMI (яркость) без пакетов Python.
+    Скрипт идёт как -EncodedCommand: кавычки и переводы строк не ломаются разбором командной строки."""
+    import base64
+    enc = base64.b64encode(script.encode("utf-16-le")).decode()
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise ToolError("system call timed out")
+    out = (r.stdout or "").strip().splitlines()
+    if not out:
+        raise ToolError((r.stderr or "powershell failed").strip()[:300])
+    return out[-1].strip()  # скрипты печатают итог одной строкой-маркером из ASCII
+
+
+# ожидание асинхронных операций WinRT из PowerShell 5.1 (await там нет, только Task.Wait через AsTask)
+_PS_WINRT = r"""
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Wait-Op($op, [Type]$t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; $task.Result }
+"""
+
+# перемотка текущего плеера через системную медиапанель (та же, что у гарнитуры и клавиш): позиция в тиках 100 нс
+_PS_SEEK = _PS_WINRT + r"""
+$M = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
+$s = (Wait-Op ($M::RequestAsync()) $M).GetCurrentSession()
+if (-not $s) { 'NOSESSION'; exit }
+$info = $s.GetPlaybackInfo()
+if (-not $info.Controls.IsPlaybackPositionEnabled) { 'NOSEEK'; exit }
+$t = $s.GetTimelineProperties()
+$pos = $t.Position
+$age = [DateTimeOffset]::Now - $t.LastUpdatedTime
+if ("$($info.PlaybackStatus)" -eq 'Playing' -and $age.TotalHours -ge 0 -and $age.TotalHours -lt 6) { $pos += $age }
+$pos += [TimeSpan]::FromSeconds(__SEC__)
+if ($pos -lt $t.StartTime) { $pos = $t.StartTime }
+if ($t.EndTime -gt [TimeSpan]::Zero -and $pos -gt $t.EndTime) { $pos = $t.EndTime }
+$ok = Wait-Op ($s.TryChangePlaybackPositionAsync($pos.Ticks)) ([bool])
+"OK $ok $([int]$pos.TotalSeconds) $([int]$t.EndTime.TotalSeconds)"
+"""
+
+# Wi-Fi как переключатель в быстрых настройках Windows: без прав администратора, в отличие от netsh
+_PS_RADIO = _PS_WINRT + r"""
+$R = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]
+$acc = Wait-Op ($R::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+if ("$acc" -ne 'Allowed') { "DENIED $acc"; exit }
+$r = Wait-Op ($R::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]) | Where-Object { "$($_.Kind)" -eq '__KIND__' } | Select-Object -First 1
+if (-not $r) { 'NORADIO'; exit }
+$res = Wait-Op ($r.SetStateAsync([Windows.Devices.Radios.RadioState]::__STATE__)) ([Windows.Devices.Radios.RadioAccessStatus])
+"OK $res"
+"""
+
+# яркость встроенного экрана ноутбука; внешние мониторы WMI не видит (там DDC/CI)
+_PS_BRIGHT = r"""
+$cur = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $cur) { 'NOWMI'; exit }
+$v = [Math]::Max(0, [Math]::Min(100, [int](__EXPR__)))
+Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1 | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=[uint32]1; Brightness=[byte]$v} | Out-Null
+"OK $v"
+"""
+
+
+def _int_arg(args, key, default):
+    try:
+        return int(float(args.get(key, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _seek(sec):
+    out = _ps(_PS_SEEK.replace("__SEC__", str(int(sec))))
+    if out == "NOSESSION":
+        raise ToolError("nothing is playing")
+    if out == "NOSEEK":
+        raise ToolError("this player does not allow seeking")
+    parts = out.split()
+    if len(parts) < 4 or parts[1] != "True":
+        raise ToolError(f"player refused to seek ({out})")
+    pos, end = int(parts[2]), int(parts[3])
+    return f"seeked {'+' if sec >= 0 else ''}{sec}s, now at {pos // 60}:{pos % 60:02d}" + \
+        (f" of {end // 60}:{end % 60:02d}" if end else "")
+
+
+def _endpoint(capture):
+    """IAudioEndpointVolume устройства Windows по умолчанию: микрофона или колонок."""
+    _com()  # COM в потоке инструмента
+    import comtypes
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    dev = AudioUtilities.GetMicrophone() if capture else AudioUtilities.GetSpeakers()
+    if dev is None:
+        raise ToolError("no default " + ("microphone" if capture else "speakers"))
+    if hasattr(dev, "EndpointVolume"):  # новые pycaw оборачивают устройство в AudioDevice, микрофон отдают голым
+        return dev.EndpointVolume
+    return dev.Activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None).QueryInterface(IAudioEndpointVolume)
+
+
+def t_system(args):
+    action = _arg(args, "action").lower()
+    value = max(0, min(100, _int_arg(args, "value", -1)))
+    if action == "volume_set":
+        if "value" not in args:
+            raise ToolError("pass value 0-100")
+        ep = _endpoint(False)
+        ep.SetMasterVolumeLevelScalar(value / 100, None)
+        if value:
+            ep.SetMute(0, None)  # «громкость 30» при выключенном звуке значит и включить его
+        return f"volume set to {value}%"
+    if action in ("mic_off", "mic_on"):
+        ep = _endpoint(True)
+        ep.SetMute(1 if action == "mic_off" else 0, None)
+        return "microphone muted: you will not hear voice commands until it is turned on" \
+            if action == "mic_off" else "microphone on"
+    if action in ("wifi_off", "wifi_on"):
+        out = _ps(_PS_RADIO.replace("__KIND__", "WiFi").replace("__STATE__", "Off" if action == "wifi_off" else "On"))
+        if out == "NORADIO":
+            raise ToolError("no Wi-Fi adapter")
+        if out != "OK Allowed":
+            raise ToolError(f"Windows refused: {out}")
+        return "Wi-Fi off" if action == "wifi_off" else "Wi-Fi on"
+    if action.startswith("brightness_"):
+        if action == "brightness_set":
+            if "value" not in args:
+                raise ToolError("pass value 0-100")
+            expr = str(value)
+        else:
+            expr = "$cur.CurrentBrightness " + ("+ 15" if action == "brightness_up" else "- 15")
+        out = _ps(_PS_BRIGHT.replace("__EXPR__", expr))
+        if out == "NOWMI":
+            raise ToolError("brightness control is not available for this display")
+        return f"brightness {out.split()[-1]}%"
+    u = ctypes.windll.user32
+    if action == "screen_off":
+        # PostMessage, а не SendMessage: широковещательный SendMessage ждёт каждое окно и может повиснуть
+        u.PostMessageW(0xFFFF, 0x0112, 0xF170, 2)  # HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, выкл
+        return "screen off (any mouse move or key turns it on)"
+    if action == "screen_on":
+        u.PostMessageW(0xFFFF, 0x0112, 0xF170, -1)
+        u.mouse_event(1, 1, 0, 0, 0)  # MOUSEEVENTF_MOVE туда-обратно: надёжнее команды питания будит экран
+        u.mouse_event(1, -1, 0, 0, 0)
+        return "screen on"
+    raise ToolError("unknown action")
+
+
 def t_media(args):
     action = _arg(args, "action").lower()
+    if action in ("seek_forward", "seek_back"):
+        sec = abs(_int_arg(args, "seconds", 10)) or 10
+        return _seek(sec if action == "seek_forward" else -sec)
     vk = _VK.get(action)
     if vk is None:
         raise ToolError("unknown action")
@@ -903,7 +1062,7 @@ def t_datetime(args):
 
 HANDLERS = {"net_search": t_net_search, "datetime": t_datetime, "browser_open": t_browser_open, "net_read": t_net_read, "launch_app": t_launch_app,
             "open_url": t_open_url, "browser_search": t_browser_search, "open_folder": t_open_folder,
-            "media": t_media, "weather": t_weather}
+            "media": t_media, "system": t_system, "weather": t_weather}
 
 
 TEXT_TOOLS = """

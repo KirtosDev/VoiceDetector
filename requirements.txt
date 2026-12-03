@@ -3,6 +3,8 @@ sounddevice
 numpy
 vosk
 comtypes
+# громкость и микрофон для инструмента system помощника
+pycaw
 # мини-браузер для поиска помощника (Chromium); без него поиск идёт через Bing без окна
 PySide6-WebEngine
 # озвучка Silero (качественная нейросеть, русский, на процессоре): pip install torch --index-url https://download.pytorch.org/whl/cpu
