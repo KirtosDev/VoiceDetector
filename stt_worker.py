@@ -84,14 +84,16 @@ def main():
     sr = int(sd.query_devices(device, "input")["default_samplerate"])
     rec = vosk.KaldiRecognizer(model, sr)
     q = queue.Queue(maxsize=200)
+    drops = [0]
 
     def cb(indata, frames, t, status):
         try:
             q.put_nowait(bytes(indata))
         except queue.Full:
-            pass
+            drops[0] += 1  # распознавание не успевает: 20 с звука в очереди, новые кадры теряются
 
     open_until, prev, muted, last = 0.0, b"", False, ""
+    part_t = lag_t = 0.0
     with sd.RawInputStream(device=device, samplerate=sr, blocksize=sr // 10, dtype="int16", channels=1,
                            callback=cb):
         threading.Thread(target=commands, daemon=True).start()
@@ -100,6 +102,11 @@ def main():
         while True:
             data = q.get()
             now = time.time()
+            # отставание: в очереди больше 1 с звука — сообщить (не чаще раза в 5 с)
+            if (q.qsize() >= 10 or drops[0]) and now - lag_t > 5 and st["listen"]:
+                lag_t = now
+                say({"lag": round(q.qsize() / 10, 1), "drops": drops[0]})
+                drops[0] = 0
             if st["flush"]:
                 st["flush"] = False
                 text = json.loads(rec.FinalResult()).get("text", "").strip()
@@ -134,7 +141,9 @@ def main():
                 last = ""
                 if text:
                     say({"final": text})
-            else:
+            elif q.empty() and now - part_t >= 0.2:
+                # промежуточный текст дорог на большой модели: только когда догнали звук и не чаще 5 раз в с
+                part_t = now
                 part = json.loads(rec.PartialResult()).get("partial", "").strip()
                 if part and part != last:
                     last = part

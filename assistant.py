@@ -1,7 +1,8 @@
 """Голосовой помощник VoiceDetector.
 
 Локальная модель через llama-server (bin/llama, запускается и останавливается сам), распознавание речи Vosk
-(models/vosk-model-small-ru-*), озвучка голосами Windows (SAPI и OneCore), активация словом без клавиш.
+(models/vosk-model-small-ru-*), озвучка нейросетью Silero (tts_silero.py) или голосами Windows (SAPI и OneCore),
+по ходу ответа модели, активация словом без клавиш.
 Инструменты перенесены из плагина voiceos llm-panel: поиск в интернете, чтение страниц, запуск программ,
 ссылки, папки, медиаклавиши.
 """
@@ -11,6 +12,7 @@ import html
 import json
 import os
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -28,6 +30,7 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QObject, Signal
 
+import tts_silero as TS
 from numwords import words_to_digits
 
 HERE = Path(__file__).resolve().parent
@@ -43,13 +46,17 @@ DEFAULT_PROMPT = ("Ты голосовой помощник по имени Мо
                   "погоду, цены, новости, ищи в интернете.")
 ASSIST_DEFAULT = {
     "enabled": False,
-    "wake_word": "мозг",
+    "wake_word": "мозг",  # слова-обращения через запятую: «бот, бота, робот» — сработает любое
+    "wake_reply": "Да?",  # отклик голосом на одно слово-обращение (через запятую — случайный), пусто — писк
     "model_path": DEFAULT_MODEL,
     "ctx": 8192,          # контекст модели, токенов
     "history": 10,        # сколько последних обменов «вопрос-ответ» помнить
     "system_prompt": DEFAULT_PROMPT,
     "voice": "",          # описание голоса Windows; пусто — первый русский
-    "rate": 0,            # скорость речи SAPI -10..10
+    "rate": 0,            # скорость речи -10..10 (SAPI; у Silero пять ступеней)
+    "tts_engine": "silero",  # движок озвучки: "silero" (нейросеть, без интернета) или "windows" (голоса SAPI)
+    "silero_voice": "xenia",  # голос Silero: xenia, kseniya, baya, aidar, eugene
+    "tts_stream": True,   # говорить по ходу ответа модели (по предложениям), а не после всего ответа
     "idle_unload": 30,    # минут простоя до выгрузки модели из видеокарты, 0 — не выгружать
     "mic_sens": 70,       # чувствительность микрофона 0..100: 100 — слышит всё, 0 — только громкую речь
     "send_delay": 800,    # мс тишины после фразы перед отправкой модели (куски речи склеиваются)
@@ -69,6 +76,8 @@ ASSIST_DEFAULT = {
     "follow_up": 60,     # секунд после ответа слушать без слова-обращения (продолжение разговора), 0 — выкл
     "vosk_model": "",    # папка модели Vosk в models\ ("" — самая точная из имеющихся)
     "barge_in": True,    # заговорил во время ответа — озвучка обрывается и помощник слушает новую команду
+    "chat_open": False,  # блок «Диалог» на вкладке развёрнут
+    "live_open": False,  # блок «Живой вывод» модели развёрнут
 }
 
 
@@ -224,8 +233,10 @@ class LlamaServer:
                     "--host", "127.0.0.1", "--port", str(self.port), "--jinja"]
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
             log = open(self.log_path, "wb")
+            # приоритет ниже обычного: процессор в первую очередь распознаванию речи
             self.proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         cwd=str(exe.parent), creationflags=CREATE_NO_WINDOW)
+                                         cwd=str(exe.parent),
+                                         creationflags=CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
             log.close()
             self.job.add(self.proc)
             self.key = (model, ctx)
@@ -296,6 +307,149 @@ class LlamaServer:
             return _http_json(f"http://127.0.0.1:{self.port}/v1/chat/completions", payload, timeout)
         finally:
             self.last_use = time.time()
+
+    def chat_stream(self, payload, timeout=120, on_progress=None, cancel=None, ctx_max=0):
+        """Тот же запрос, что chat(), но потоком (SSE): ответ собирается по кусочкам, а on_progress(dict) получает
+        ход генерации не чаще ~10 раз/с и в конце. Возвращает тот же формат, что chat():
+        {"choices": [{"message": {content, reasoning_content, tool_calls}, "finish_reason"}], "usage", "timings"}.
+        cancel (threading.Event) обрывает чтение: возвращается собранное к этому моменту (+ "cancelled": True)."""
+        self.last_use = time.time()
+        body = dict(payload)
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+        body["timings_per_token"] = True  # llama-server: timings в каждом куске (живая скорость); лишние поля игнорирует
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
+                                     data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        t0 = time.time()
+        content, reasoning = [], []
+        calls = {}  # индекс вызова -> {"id", "name", "arguments"}: куски склеиваются по index
+        st = {"n": 0, "t_first": None, "phase": "prompt", "last": 0.0}
+        timings, usage, finish = {}, {}, [None]
+        est_prompt = len(json.dumps(payload.get("messages") or [], ensure_ascii=False)) // 3  # грубо, пока нет timings
+        holder = {}
+        done = threading.Event()
+
+        def abort_stream():
+            r = holder.get("resp")
+            if r is None:
+                return
+            try:  # закрыть сокет, чтобы чтение, ждущее данных, вышло сразу
+                r.fp.raw._sock.shutdown(2)
+            except Exception:
+                pass
+            try:
+                r.close()
+            except Exception:
+                pass
+
+        def watch():
+            while not done.wait(0.2):
+                if cancel is not None and cancel.is_set():
+                    abort_stream()
+                    return
+
+        def progress(final=False):
+            if on_progress is None:
+                return
+            now = time.time()
+            if not final and now - st["last"] < 0.1:
+                return
+            st["last"] = now
+            n_gen = int(timings.get("predicted_n") or usage.get("completion_tokens") or st["n"])
+            tps = float(timings.get("predicted_per_second") or 0)
+            if not tps and st["t_first"] and now - st["t_first"] > 0.05:
+                tps = st["n"] / (now - st["t_first"])
+            p_n = int(timings.get("prompt_n") or 0)
+            if usage.get("total_tokens"):
+                ctx_used = int(usage["total_tokens"])
+            elif p_n:
+                ctx_used = p_n + int(timings.get("cache_n") or 0) + n_gen
+            else:
+                ctx_used = est_prompt + n_gen
+            info = {"phase": "done" if final else st["phase"], "reasoning": "".join(reasoning),
+                    "content": "".join(content), "n_gen": n_gen, "tps": round(tps, 1),
+                    "prompt_tps": round(float(timings.get("prompt_per_second") or 0), 1), "prompt_n": p_n,
+                    "ctx_used": ctx_used, "ctx_max": int(ctx_max or 0), "elapsed": round(now - t0, 1)}
+            try:
+                on_progress(info)
+            except Exception:
+                pass  # сбой окна не должен ронять запрос
+
+        threading.Thread(target=watch, daemon=True).start()
+        cancelled = False
+        progress()  # сразу «читает вопрос»: заголовки ответа приходят только после обработки промпта
+        try:
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    holder["resp"] = resp
+                    for raw in resp:
+                        if cancel is not None and cancel.is_set():
+                            cancelled = True
+                            break
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line.startswith("data:"):
+                            continue  # пустые строки-разделители и «: комментарии» SSE
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        if obj.get("error"):
+                            err = obj["error"]
+                            raise RuntimeError("Модель вернула ошибку: "
+                                               + str(err.get("message") if isinstance(err, dict) else err))
+                        if obj.get("timings"):
+                            timings.update(obj["timings"])
+                        if obj.get("usage"):
+                            usage.update(obj["usage"])
+                        ch = (obj.get("choices") or [{}])[0]
+                        if ch.get("finish_reason"):
+                            finish[0] = ch["finish_reason"]
+                        d = ch.get("delta") or {}
+                        got = False
+                        if d.get("reasoning_content"):
+                            reasoning.append(d["reasoning_content"])
+                            st["phase"], got = "think", True
+                        if d.get("content"):
+                            content.append(d["content"])
+                            st["phase"], got = "write", True
+                        for tc in d.get("tool_calls") or []:
+                            c = calls.setdefault(int(tc.get("index") or 0), {"id": "", "name": "", "arguments": ""})
+                            fn = tc.get("function") or {}
+                            if tc.get("id"):
+                                c["id"] = tc["id"]
+                            if fn.get("name"):
+                                c["name"] += fn["name"]  # имя обычно приходит целиком, но склеиваем на всякий случай
+                            if fn.get("arguments"):
+                                c["arguments"] += fn["arguments"]
+                            st["phase"], got = "tool", True
+                        if got:
+                            st["n"] += 1
+                            if st["t_first"] is None:
+                                st["t_first"] = time.time()
+                        progress()
+            except (OSError, ValueError, AttributeError) as e:
+                if cancel is not None and cancel.is_set():
+                    cancelled = True  # оборвали сами: закрытый сокет бросает исключение чтения
+                else:
+                    raise RuntimeError(f"Обрыв потока ответа модели: {e}")
+        finally:
+            done.set()
+            self.last_use = time.time()
+        progress(final=True)
+        msg = {"role": "assistant", "content": "".join(content), "reasoning_content": "".join(reasoning)}
+        if calls:
+            msg["tool_calls"] = [{"id": c["id"] or f"call_{i}", "type": "function",
+                                  "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+                                 for i, c in sorted(calls.items())]
+        out = {"choices": [{"index": 0, "message": msg, "finish_reason": finish[0]}], "usage": usage,
+               "timings": timings}
+        if cancelled:
+            out["cancelled"] = True
+        return out
 
 
 # ====================================================================== инструменты
@@ -915,8 +1069,340 @@ def vosk_model_dir(name=""):
     return found[0] if found else None
 
 
+# смайлики в ответе: голос Windows читает их названиями («улыбающееся лицо»); вместо этого — звук или ничего
+_EMOJI_SOUNDS = [
+    ("😂🤣😹", "ха-ха-ха!"),
+    ("😄😁😆😃😀😸😺", "ха-ха!"),
+    ("😅😬", "хе-хе."),
+    ("🤭😏😜😝😛🙈", "хи-хи!"),
+    ("😉", "хе."),
+    ("😢😭😞😔🥲☹🙁😿", "эх..."),
+    ("😮😲😯😱🤯😳", "ого!"),
+    ("🤔🧐", "хм..."),
+    ("😴🥱", "а-а-ах..."),
+    ("😡😠🤬", "грр!"),
+    ("🤩🥳🎉", "ура!"),
+    ("😋", "м-м-м!"),
+]
+_EMOJI_MAP = {ch: s for chars, s in _EMOJI_SOUNDS for ch in chars}
+# всё остальное из смайликов и значков: 🙂 👍 ❤ ✅ 🔥 и т.п. — молча
+_EMOJI_ANY = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿⌀-⏿️‍\U0001F3FB-\U0001F3FF]")
+_EMOTICONS = [(re.compile(r"(?<!\w)(?::|;|=)-?D+(?!\w)|\bxD+\b|\bХД\b", re.I), " ха-ха!"),
+              (re.compile(r"(?<![\w)(])(?::|;|=)-?[)(PpОо3*]+|\)\)+|\(\(+"), " ")]
+
+
+def _emoji_to_sounds(text):
+    """Смайлики -> звуки смеха и т.п. для озвучки: 😂 -> «ха-ха-ха!», 🤔 -> «хм...», остальные убрать.
+    Подряд одинаковые звуки не повторяются (😂😂😂 — один раз)."""
+    out, prev = [], None
+    for ch in text:
+        s = _EMOJI_MAP.get(ch)
+        if s is not None:
+            if s != prev:
+                out.append(" " + s + " ")
+            prev = s
+            continue
+        if _EMOJI_ANY.match(ch):
+            continue
+        if not ch.isspace():
+            prev = None
+        out.append(ch)
+    text = "".join(out)
+    for rx, s in _EMOTICONS:
+        text = rx.sub(s, text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
 def _stems(text):
     return {w[:4] for w in re.findall(r"[\wё]+", text.lower().replace("ё", "е"))}
+
+
+# ====================================================================== потоковая озвучка
+# сокращения и инициалы: точка после них не конец предложения
+_ABBR = {"т", "г", "гг", "ул", "им", "др", "пр", "см", "руб", "тыс", "млн", "млрд", "коп", "мин", "сек", "ч",
+         "км", "кг", "ср", "стр", "напр", "проф", "акад", "рис", "пл", "д", "к", "кв", "обл", "вв", "св"}
+
+
+def _clean_speech(text):
+    """Кусок ответа -> то, что можно говорить: без ссылок, смайликов-названий и markdown-символов."""
+    text = re.sub(r"https?://\S+", "", text)
+    text = _emoji_to_sounds(text)
+    return re.sub(r"[*#_`>|]", "", text).strip()
+
+
+def _split_speech(buf, final=False, min_len=20, max_len=220):
+    """Из накопленного текста вырезать готовые предложения: (куски, остаток). Конец — . ! ? … или перенос строки;
+    точка внутри числа («3.5»), сокращения («т. е.», «ул.»), инициала и перед строчной буквой — не конец.
+    Куски короче min_len склеиваются со следующим; слишком длинный хвост без точек режется по запятой/пробелу.
+    final=True — конец текста: остаток тоже уходит куском."""
+    pieces, start, i, n = [], 0, 0, len(buf)
+    while i < n:
+        c = buf[i]
+        if c not in ".!?…\n":
+            i += 1
+            continue
+        end = i + 1
+        while end < n and buf[end] in ".!?…\"»”')":  # хвост «?!», «...», закрывающая кавычка
+            end += 1
+        if c == "\n":
+            ok = True
+        elif end >= n:
+            ok = final  # дальше ничего нет: точка может оказаться запятой в числе, ждём следующий кусок
+        else:
+            ok = buf[end].isspace()
+            if ok and c == ".":
+                m = re.search(r"(\w+)$", buf[max(start, i - 12):i])
+                w = m.group(1).lower() if m else ""
+                nxt = buf[end:].lstrip()
+                if len(w) == 1 or w in _ABBR or (nxt and nxt[0].islower()) or (not nxt and not final):
+                    ok = False
+        if ok and (len(buf[start:end].strip()) >= min_len or (final and end >= n)):
+            pieces.append(buf[start:end])
+            start = end
+        i = end
+    rest = buf[start:]
+    if final:
+        if rest.strip():
+            pieces.append(rest)
+        return pieces, ""
+    if len(rest) > max_len:
+        cut = max(rest.rfind(", ", 0, max_len), rest.rfind("; ", 0, max_len), rest.rfind(": ", 0, max_len))
+        if cut < 60:
+            cut = rest.rfind(" ", 0, max_len)
+        if cut >= 60:
+            pieces.append(rest[:cut + 1])
+            rest = rest[cut + 1:]
+    return pieces, rest
+
+
+class _StepSpeech:
+    """Озвучка одного шага модели по ходу стрима: из накопленного content вырезает готовые предложения и отдаёт
+    в конвейер. Рассуждения <think>, блоки ``` и JSON вызова инструмента не озвучиваются."""
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.pos = 0      # сколько знаков «говорибельного» текста уже отдано
+        self.fed = 0      # сколько знаков реально ушло в озвучку на этом шаге
+        self.stopped = False
+
+    @staticmethod
+    def speakable(content):
+        """Начало ответа, которое уже можно говорить; растёт только вперёд (то, что отрезали, потом не появляется)."""
+        t = re.sub(r"<think>.*?</think>", "", content, flags=re.S)
+        i = t.find("<think>")  # рассуждение ещё идёт
+        if i >= 0:
+            t = t[:i]
+        t = re.sub(r"<(?:/?t(?:h(?:i(?:n(?:k)?)?)?)?|/)?$", "", t)  # недописанный тег на конце
+        t = re.sub(r"```.*?```", " ", t, flags=re.S)
+        i = t.find("```")  # блок кода ещё пишется
+        if i >= 0:
+            t = t[:i]
+        t = re.sub(r"`{1,2}$", "", t)
+        m = re.search(r"\{\s*\"|\[\s*\{|\{\s*$", t)  # JSON вызова инструмента и всё после него
+        if m:
+            t = t[:m.start()]
+        return t
+
+    def update(self, content, final=False):
+        if self.stopped:
+            return
+        t = self.speakable(content)
+        pieces, _ = _split_speech(t[self.pos:], final)
+        for p in pieces:
+            self.pos += len(p)
+            self.fed += self.pipe.feed(p)
+        if final:
+            self.stopped = True
+
+
+class SpeechPipe:
+    """Конвейер озвучки одного ответа: куски текста -> синтез (поток) -> воспроизведение (поток).
+    Следующий кусок синтезируется, пока играет предыдущий, поэтому пауз между предложениями нет.
+    Пока в конвейере что-то есть, a.speaking = True; по окончании echo_until = сейчас + 1.5 с."""
+
+    def __init__(self, a, t0):
+        self.a = a
+        self.t0 = t0                # начало вопроса: от него считаем «первый звук»
+        self.tq = queue.Queue()     # тексты на синтез
+        self.pq = queue.Queue(maxsize=2)  # готовый звук (не больше двух кусков вперёд)
+        self.lock = threading.Lock()
+        self.pending = 0            # кусков отдано, но ещё не доиграно
+        self.total = 0              # знаков отдано всего (лимит озвучки)
+        self.limit = max(800, int(a.s.get("max_tokens") or 600) * 6)
+        self.started = self.closed = self.dead = self.first = False
+        self.last_step_fed = 0      # сколько знаков озвучил последний шаг модели
+        self.done = threading.Event()
+
+    def _stop(self):
+        if self.a.cancel.is_set():
+            self.dead = True
+        return self.dead
+
+    def feed(self, text):
+        """Очистить кусок и поставить в очередь. Возвращает, сколько знаков ушло в озвучку."""
+        if self._stop():
+            return 0
+        text = _clean_speech(text)
+        room = self.limit - self.total
+        if room <= 0 or not re.search(r"[\wё]", text):
+            return 0
+        text = text[:room]
+        a = self.a
+        with self.lock:
+            if self.closed:
+                return 0
+            if not self.started:
+                self.started = True
+                # свежий ответ: эхо-основы только слова-обращения, дальше дополняются каждым куском
+                a.echo_stems = _stems(a.s.get("wake_word") or "")
+                a.mute_pieces = False
+                a.barged = False
+                a.state.emit("Говорю…")
+                threading.Thread(target=self._synth_loop, daemon=True, name="vd-tts-synth").start()
+                threading.Thread(target=self._play_loop, daemon=True, name="vd-tts-play").start()
+            self.total += len(text)
+            self.pending += 1
+            a.echo_stems = a.echo_stems | _stems(text)  # микрофон не глушим: свою речь узнаём по словам ответа
+            a.speaking = True
+        self.tq.put(text)
+        return len(text)
+
+    def say(self, text):
+        """Сказать готовый текст целиком (по предложениям, чтобы синтез шёл вперёд проигрывания)."""
+        pieces, _ = _split_speech(_clean_speech(text), final=True)
+        return sum(self.feed(p) for p in pieces)
+
+    def _one_done(self):
+        with self.lock:
+            self.pending = max(0, self.pending - 1)
+            if self.pending == 0:
+                self.a.speaking = False
+                self.a.echo_until = time.time() + 1.5
+
+    def _synth_loop(self):
+        a = self.a
+        try:
+            while True:
+                text = self.tq.get()
+                if text is None:
+                    break
+                if self._stop():
+                    continue  # оборвали: недосказанное выбрасываем, итоги подведёт проигрыватель
+                try:
+                    x, sr = a._tts(text)
+                    vol = max(0, min(150, int(a.s.get("tts_volume", 100)))) / 100.0
+                    x = np.clip(np.asarray(x, dtype=np.float32) * vol, -1.0, 1.0)
+                except Exception as e:
+                    a.log.emit(f"⚠ Озвучка: {e}")
+                    self._one_done()
+                    continue
+                if len(x) == 0:
+                    self._one_done()
+                    continue
+                while not self._stop():
+                    try:
+                        self.pq.put((x, sr), timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        finally:
+            while not self._stop():  # метка конца для проигрывателя (на обрыве он выйдет сам)
+                try:
+                    self.pq.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    pass
+
+    def _write(self, stream, x):
+        """Звук кусками по 50 мс: обрыв слышен почти сразу, а вывод идёт без щелчков."""
+        step = max(1, int(stream.samplerate * 0.05))
+        x = np.ascontiguousarray(x.reshape(-1, 1))
+        for i in range(0, len(x), step):
+            if self._stop():
+                stream.abort()
+                return
+            stream.write(x[i:i + step])
+
+    def _play_loop(self):
+        a = self.a
+        stream, cur_sr = None, None
+        try:
+            while True:
+                try:
+                    item = self.pq.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop():
+                        break
+                    continue
+                if item is None or self._stop():
+                    break
+                x, sr = item
+                try:
+                    if stream is None or sr != cur_sr:
+                        if stream is not None:
+                            stream.stop()
+                            stream.close()
+                        stream = sd.OutputStream(samplerate=sr, channels=1, dtype="float32")
+                        cur_sr = sr
+                    if not stream.active:
+                        stream.start()
+                    if not self.first:
+                        self.first = True
+                        a.log.emit(f"🔊 первый звук через {time.time() - self.t0:.1f} с")
+                    self._write(stream, x)
+                    if self.pending <= 1 and not self._stop():
+                        stream.stop()  # последний кусок: дождаться, пока он доиграет
+                except Exception as e:
+                    if not self._stop():
+                        a.log.emit(f"⚠ Воспроизведение: {e}")
+                    try:
+                        stream.abort()
+                        stream.close()
+                    except Exception:
+                        pass
+                    stream = None
+                self._one_done()
+        finally:
+            if stream is not None:
+                try:
+                    if self._stop():
+                        stream.abort()
+                    else:
+                        stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+            with self.lock:
+                was = self.pending > 0
+                self.pending = 0
+                if was or a.speaking:
+                    a.speaking = False
+                    a.echo_until = time.time() + 1.5
+            self.done.set()
+
+    def close(self):
+        """Текста больше не будет: дождаться, пока всё сказано (или оборвано)."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            started = self.started
+        if not started:
+            return
+        self.tq.put(None)
+        while not self.done.wait(0.1):
+            if self._stop():
+                break
+
+    def abort(self):
+        """Оборвать: очередь выбросить, синтез следующего куска не начинать, звук остановить."""
+        self.dead = True
+        try:
+            while True:
+                self.tq.get_nowait()
+        except queue.Empty:
+            pass
+        self.tq.put(None)
 
 
 class Listener(threading.Thread):
@@ -933,6 +1419,7 @@ class Listener(threading.Thread):
         self.listen = True  # False — распознавание на паузе до команды listen 1 (режим «только кнопка»)
         self.on_phrase = on_phrase
         self.on_partial = on_partial  # недоговорённая фраза (для прерывания озвучки)
+        self.on_info = None           # сообщение в журнал (отставание распознавания)
         self.on_error = on_error
         self.sens = sens  # функция -> чувствительность 0..100 (ползунок работает сразу)
         self.stop_ev = threading.Event()
@@ -967,7 +1454,7 @@ class Listener(threading.Thread):
                     [str(exe), str(Path(__file__).with_name("stt_worker.py")), str(md), self.device or "",
                      "1" if self.listen else "0"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-                    creationflags=CREATE_NO_WINDOW)
+                    creationflags=CREATE_NO_WINDOW | subprocess.HIGH_PRIORITY_CLASS)  # речь важнее всего
             if Listener._job is None:
                 Listener._job = _Job()
             Listener._job.add(self.proc)
@@ -986,6 +1473,11 @@ class Listener(threading.Thread):
                 elif "partial" in m:
                     if self.on_partial:
                         self.on_partial(m["partial"])
+                elif "lag" in m:
+                    if self.on_info:
+                        self.on_info(f"🐢 Распознавание отстаёт на {m['lag']} с"
+                                     + (f", потеряно {m['drops'] / 10:.1f} с речи" if m.get("drops") else "")
+                                     + ": модель Vosk не успевает, выбери «Large быстрая» или Small")
                 elif m.get("stage") == "ready":
                     self.on_stage("ready", f"{md.name}, микрофон: {m.get('mic') or 'по умолчанию'}")
                 elif m.get("stage") == "error":
@@ -1041,6 +1533,8 @@ class Assistant(QObject):
     state = Signal(str)   # короткое состояние
     ready = Signal(str)   # индикатор готовности: распознавание и модель
     all_ready = Signal()  # всё загрузилось, можно говорить
+    # ход ответа модели для живой панели (имя не llm: так уже называется кортеж состояния модели self.llm)
+    llm_live = Signal(dict)
 
     def __init__(self, settings, save, log_dir):
         super().__init__()
@@ -1055,6 +1549,10 @@ class Assistant(QObject):
         self.speaking = False
         self.echo_until = 0.0   # после конца озвучки ещё ловим её хвост в микрофоне
         self.echo_stems = set()  # основы слов текущего ответа: их в микрофоне считаем эхом
+        self._ack_cache = {}     # отклик на обращение: (фраза, движок, голос, скорость) -> звук
+        self._pipe = None        # конвейер озвучки текущего ответа (SpeechPipe)
+        self._silero_bad = False  # Silero не поднялся: говорим голосом Windows до смены настройки
+        self._warming = False
         self.mute_pieces = False
         self.barged = False  # ответ перебили голосом: договорённое — новая команда
         self.stt = ("off", "")  # (стадия, подробность) распознавания
@@ -1084,8 +1582,8 @@ class Assistant(QObject):
         if m == "ptt":
             return "Жду кнопку: зажми и говори, отпусти — отправлю"
         if m == "both":
-            return f"Скажи «{self.s['wake_word']}» и вопрос или зажми кнопку"
-        return f"Слушаю. Скажи «{self.s['wake_word']}» и вопрос"
+            return f"Скажи «{self.wake_name()}» и вопрос или зажми кнопку"
+        return f"Слушаю. Скажи «{self.wake_name()}» и вопрос"
 
     # ---- кнопка «зажал — говоришь»
     def ptt_down(self):
@@ -1152,6 +1650,7 @@ class Assistant(QObject):
         # события только от текущего слушателя: старый (сменили модель) может догружаться в фоне
         lst.on_stage = lambda st, info: self.listener is lst and self._set_ready(stt=(st, info))
         lst.on_flush = lambda text: self.listener is lst and self._ptt_done(text)
+        lst.on_info = lambda msg: self.listener is lst and self.log.emit(msg)
         lst.listen = self.wake_on()  # «только кнопка»: распознавание спит, пока кнопка не зажата
         self.listener = lst
         self._set_ready(stt=("loading", md.name))
@@ -1163,12 +1662,15 @@ class Assistant(QObject):
     def _ensure_llm(self):
         if not self.server.running():
             self._set_ready(llm=("loading", Path(self.s["model_path"]).stem))
+            self.llm_live.emit({"phase": "loading"})
         try:
             self.server.ensure(self.s["model_path"], int(self.s["ctx"]), self.state.emit)
         except Exception as e:
             self._set_ready(llm=("error", str(e)))
+            self.llm_live.emit({"phase": "idle"})
             raise
         self._set_ready(llm=("ready", Path(self.s["model_path"]).stem))
+        self.llm_live.emit({"phase": "idle"})  # дальше _run пришлёт свои фазы
 
     def _preload(self):
         if not self.s.get("enabled"):  # успели выключить, пока поток стартовал
@@ -1225,6 +1727,8 @@ class Assistant(QObject):
         """Выключить всё: микрофон, распознавание, озвучку, модель (процесс llama-server с видеопамятью).
         Окно не ждёт: модель выгружается в фоне; wait=True — дождаться (при выходе из программы)."""
         self.cancel.set()
+        if self._pipe is not None:
+            self._pipe.abort()
         self.await_until = 0.0
         with self._pend_lock:
             if self._pend_timer is not None:
@@ -1283,6 +1787,8 @@ class Assistant(QObject):
     def _on_partial(self, text):
         if self.speaking and not self.mute_pieces:
             self._barge(text)
+        elif not self.busy.locked():  # что Vosk слышит прямо сейчас, пока фраза не закончена
+            self.state.emit(f"🎙 {text}…")
 
     def _on_piece(self, text):
         """Кусок речи от Vosk. Ждём send_delay мс тишины: если договорил после паузы, куски склеиваются."""
@@ -1331,13 +1837,65 @@ class Assistant(QObject):
         if text:
             self._on_phrase(text)
 
+    def _wakes(self):
+        """Слова-обращения из настройки (через запятую)."""
+        return [w.strip().lower().replace("ё", "е") for w in (self.s.get("wake_word") or "").split(",") if w.strip()]
+
+    def wake_name(self):
+        ws = self._wakes()
+        return ws[0] if ws else ""
+
     def _wake_index(self, words):
-        w0 = self.s["wake_word"].strip().lower().replace("ё", "е")
+        ws = self._wakes()
         for i, w in enumerate(words):
             w = w.replace("ё", "е")
-            if w == w0 or (len(w0) >= 4 and w.startswith(w0[:-1]) and len(w) - len(w0) <= 2):
-                return i
+            for w0 in ws:  # короткие — точно, длинные — с поблажкой на окончание
+                if w == w0 or (len(w0) >= 4 and w.startswith(w0[:-1]) and len(w) - len(w0) <= 2):
+                    return i
         return -1
+
+    def _ack(self):
+        """Отклик на одно слово-обращение: фраза из «Отклик» голосом (из нескольких — случайная) или писк.
+        Микрофон на время отклика глушится, окно команды отсчитывается после него."""
+        opts = [p.strip() for p in (self.s.get("wake_reply") or "").split(",") if p.strip()]
+
+        def beep():
+            self._beep()
+            self.await_until = time.time() + AWAIT_SEC
+
+        if not opts:
+            beep()
+            return
+        # «колода»: фразы идут в случайном порядке без повторов, пока не прозвучат все; новый список — новая колода
+        bag = getattr(self, "_ack_bag", None)
+        if not bag or getattr(self, "_ack_opts", None) != opts:
+            bag = opts[:]
+            random.shuffle(bag)
+            if len(bag) > 1 and bag[-1] == getattr(self, "_ack_last", None):
+                bag[0], bag[-1] = bag[-1], bag[0]  # на стыке колод та же фраза дважды подряд не звучит
+            self._ack_opts = opts
+        phrase = bag.pop()
+        self._ack_bag, self._ack_last = bag, phrase
+        self.await_until = time.time() + AWAIT_SEC  # пока синтез, фраза с командой уже не потеряется
+        self._tts_warm()  # Silero грузится, пока человек договаривает команду
+
+        def run():
+            key = (phrase, *self._tts_voice(), self.s.get("rate") or 0)
+            try:
+                if key not in self._ack_cache:  # одна и та же фраза: синтез один раз, дальше мгновенно
+                    self._ack_cache[key] = self._tts(phrase)
+                x, sr = self._ack_cache[key]
+            except Exception as e:
+                self.log.emit(f"⚠ Отклик: {e}")
+                beep()
+                return
+            vol = max(0, min(150, int(self.s.get("tts_volume", 100)))) / 100.0
+            dur = len(x) / sr
+            if self.listener:
+                self.listener.mute(round(dur + 0.3, 2))
+            self.await_until = time.time() + dur + AWAIT_SEC
+            sd.play(np.clip(x * vol, -1.0, 1.0), sr)
+        threading.Thread(target=run, daemon=True).start()
 
     def _on_phrase(self, text):
         words = re.findall(r"[\wё]+", text.lower())
@@ -1347,8 +1905,7 @@ class Assistant(QObject):
         if i >= 0:
             cmd = " ".join(words[:i] + words[i + 1:]).strip()
             if not cmd:
-                self.await_until = time.time() + AWAIT_SEC
-                self._beep()
+                self._ack()
                 self.state.emit("Слушаю команду…")
                 return
         elif time.time() < self.await_until:
@@ -1357,6 +1914,7 @@ class Assistant(QObject):
                 return  # «а», «ну», «э» — шум, а не реплика
         else:
             self.state.emit(f"Услышано: {text}")
+            self.log.emit(f"👂 {text}")  # без обращения: видно, что расслышал Vosk (например, «вот» вместо «бот»)
             return
         self.await_until = 0.0
         cw = cmd.split()
@@ -1372,7 +1930,7 @@ class Assistant(QObject):
         """Окно разговора: sec секунд фразы без слова-обращения считаются обращёнными к помощнику."""
         until = time.time() + sec
         self.await_until = until
-        self.state.emit(f"Слушаю продолжение без «{self.s['wake_word']}» ({sec} с). «Стоп» — закончить разговор")
+        self.state.emit(f"Слушаю продолжение без «{self.wake_name()}» ({sec} с). «Стоп» — закончить разговор")
 
         def expire():
             if self.await_until == until:
@@ -1400,6 +1958,7 @@ class Assistant(QObject):
         threading.Thread(target=self._work, args=(text, speak), daemon=True).start()
 
     def _work(self, text, speak):
+        pipe = None
         try:
             self.log.emit(f"🗣 {text}")
             num = words_to_digits(text)  # «тридцать девяносто» -> «3090»: модель не гадает, какое число
@@ -1407,20 +1966,26 @@ class Assistant(QObject):
                 self.log.emit(f"🔢 {num}")
                 text = num
             t0 = time.time()
+            stream = bool(speak and self.s.get("tts_stream", True))
+            if speak:
+                self._tts_warm()  # Silero грузится, пока загружается и думает модель
+                pipe = self._pipe = SpeechPipe(self, t0)
             self._ensure_llm()
             if not self.server.native_tools and getattr(self, "_warned", None) != self.server.key:
                 self._warned = self.server.key
                 self.log.emit("ℹ Шаблон этой модели не знает инструментов: вызываю их через текст (JSON). "
                               "Надёжнее модели с инструментами, например Qwen3-4B-Instruct.")
             self.state.emit("Думаю…")
-            reply = self._run(text)
+            reply = self._run(text, pipe if stream else None)
             self.log.emit(f"🤖 {reply}   ({time.time() - t0:.1f} с)")
             self.history.append((text, reply))
             n = int(self.s.get("history") or 0)
             self.history = self.history[-n:] if n else []
             if speak and reply and not self.cancel.is_set():
                 self.state.emit("Говорю…")
-                self._speak(reply)
+                if not (stream and pipe.last_step_fed):  # потоком не озвучено (последний шаг молчал): весь ответ сейчас
+                    pipe.say(reply)
+                pipe.close()  # дождаться конца очереди; повторно потоковое не озвучиваем
             # окно разговора без слова — только когда слово-активация работает («только кнопка»: жми снова)
             if not self.cancel.is_set() and self.follow_sec() > 0 and self.wake_on():
                 self._open_dialog(self.follow_sec())
@@ -1430,9 +1995,14 @@ class Assistant(QObject):
             self.log.emit(f"⚠ {e}")
             self.state.emit(str(e))
         finally:
+            if pipe is not None:
+                pipe.abort()  # после нормального конца ничего не делает, после ошибки или «стоп» глушит остатки
+                self._pipe = None
+            self.llm_live.emit({"phase": "idle"})
             self.busy.release()
 
-    def _run(self, text):
+    def _run(self, text, pipe=None):
+        """Ответ модели с инструментами. pipe — конвейер озвучки: предложения уходят в него по ходу стрима."""
         SEARCH["engine"] = self.s.get("search") or "google"
         sys_prompt = (self.s.get("system_prompt") or DEFAULT_PROMPT) + \
             RULES.format(now=now_text())
@@ -1472,18 +2042,36 @@ class Assistant(QObject):
             if not last and native:
                 payload["tools"] = TOOLS
                 payload["tool_choice"] = "auto"
-            resp = self.server.chat(payload, timeout=600 if think else 120)
+            sp = _StepSpeech(pipe) if pipe is not None else None
+
+            def live(info, _step=step + 1, _sp=sp):  # ход ответа -> живая панель (номер шага добавляем сами)
+                info["step"], info["steps"] = _step, steps
+                self.llm_live.emit(info)
+                if _sp is not None:  # говорим готовые предложения; пошёл вызов инструмента — договариваем и молчим
+                    ph = info.get("phase")
+                    if ph == "write":
+                        _sp.update(info.get("content") or "")
+                    elif ph == "tool":
+                        _sp.update(info.get("content") or "", final=True)
+            resp = self.server.chat_stream(payload, timeout=600 if think else 120, on_progress=live,
+                                           cancel=self.cancel, ctx_max=int(self.s.get("ctx") or 0))
+            if self.cancel.is_set():  # «стоп» посреди ответа: недосказанное не выполняем и не озвучиваем
+                return ""
             msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
             rc = str(msg.get("reasoning_content") or "")
             if rc:
                 self.log.emit(f"   💭 рассуждал {len(rc)} знаков")
             calls = msg.get("tool_calls") or []
             content = re.sub(r"<think>.*?</think>", "", str(msg.get("content") or ""), flags=re.S).strip()
+            if sp is not None:  # остаток шага (фраза перед вызовом инструмента или конец ответа)
+                sp.update(str(msg.get("content") or ""), final=True)
+                pipe.last_step_fed = sp.fed
             if not calls and not last:
                 tc = parse_text_call(content)  # вызов текстом (и у Qwen бывает, если шаблон сбился)
                 if tc:
                     name, args = tc
                     self.state.emit(f"Выполняю: {name}")
+                    self.llm_live.emit({"phase": "tool_run", "tool": name, "step": step + 1, "steps": steps})
                     res = call_tool(name, args)
                     self.log.emit(f"   🔧 {name}({json.dumps(args, ensure_ascii=False)}) → {res[:120]}")
                     msgs.append({"role": "assistant", "content": content})
@@ -1513,44 +2101,79 @@ class Assistant(QObject):
                 except ValueError:
                     args = {}
                 self.state.emit(f"Выполняю: {name}")
+                self.llm_live.emit({"phase": "tool_run", "tool": name, "step": step + 1, "steps": steps})
                 res = call_tool(name, args)
                 self.log.emit(f"   🔧 {name}({json.dumps(args, ensure_ascii=False)}) → {res[:120]}")
                 msgs.append({"role": "tool", "tool_call_id": c.get("id") or name, "content": res})
+        if pipe is not None:
+            pipe.last_step_fed = 0
         return "Не успел справиться за отведённое число шагов."
 
     # ---- озвучка
-    def _speak(self, text):
-        text = re.sub(r"https?://\S+", "", text)
-        text = re.sub(r"[*#_`>|]", "", text).strip()[:max(800, int(self.s.get("max_tokens") or 600) * 6)]
-        if not text:
+    def _tts_voice(self):
+        """(движок, голос), которым сейчас говорим: Silero, пока он работает, иначе голос Windows."""
+        if (self.s.get("tts_engine") or "silero") == "silero" and not self._silero_bad:
+            return "silero", self.s.get("silero_voice") or TS.DEFAULT_VOICE
+        return "windows", self.s.get("voice") or ""
+
+    def _silero_fail(self, e):
+        if not self._silero_bad:  # одно сообщение на всё время, а не на каждый кусок
+            self._silero_bad = True
+            self.log.emit(f"⚠ Silero недоступен ({e}): озвучка голосом Windows. "
+                          "Установи: pip install torch --index-url https://download.pytorch.org/whl/cpu")
+
+    def _tts(self, text):
+        """Единая точка синтеза: текст -> (float32 моно, частота) выбранным движком. Silero не поднялся —
+        откат на голос Windows."""
+        rate = self.s.get("rate") or 0
+        eng, voice = self._tts_voice()
+        if eng == "silero":
+            try:
+                return TS.synth(text, voice, rate, log=self.log.emit)
+            except TS.SileroError as e:
+                self._silero_fail(e)
+            except Exception as e:  # сбой на этом куске (не недоступность): остальные пробуем снова Silero
+                self.log.emit(f"⚠ Silero: {e}; этот кусок голосом Windows")
+        return _synth(text, self.s.get("voice") or "", rate)
+
+    def _tts_warm(self):
+        """Загрузить Silero заранее, в фоне (первый синтез иначе ждёт torch и модель несколько секунд)."""
+        if self._warming or self._silero_bad or TS.loaded() or (self.s.get("tts_engine") or "silero") != "silero":
             return
-        try:
-            x, sr = _synth(text, self.s.get("voice") or "", self.s.get("rate") or 0)
-        except Exception as e:
-            self.log.emit(f"⚠ Озвучка: {e}")
-            return
-        vol = max(0, min(150, int(self.s.get("tts_volume", 100)))) / 100.0
-        x = np.clip(x * vol, -1.0, 1.0)
-        # микрофон не глушим: свою речь узнаём по словам ответа (эхо), а «стоп» и новую фразу слышим сразу
-        self.echo_stems = _stems(text) | _stems(self.s.get("wake_word") or "")
-        self.mute_pieces = False
-        self.barged = False
-        self.speaking = True
-        try:
-            dur = len(x) / sr
-            sd.play(x, sr)
-            t_end = time.time() + dur + 0.3
-            while time.time() < t_end and not self.cancel.is_set():
-                time.sleep(0.05)
-            if self.cancel.is_set():
-                sd.stop()
-        finally:
-            self.speaking = False
-            self.echo_until = time.time() + 1.5
+        self._warming = True
+
+        def run():
+            try:
+                TS.load(self.log.emit)
+            except TS.SileroError as e:
+                self._silero_fail(e)
+            except Exception as e:
+                self.log.emit(f"⚠ Silero: {e}")
+            finally:
+                self._warming = False
+        threading.Thread(target=run, daemon=True, name="vd-tts-warm").start()
+
+    def reset_tts(self):
+        """Движок или голос сменили в настройках: Silero пробуем снова, отклики озвучиваем заново."""
+        self._silero_bad = False
+        self._ack_cache.clear()
+
+    def speak_sample(self, text="Привет! Я твой голосовой помощник."):
+        """Прослушать текущий голос: фраза в фоне, мимо очереди ответа."""
+        def run():
+            try:
+                x, sr = self._tts(text)
+                vol = max(0, min(150, int(self.s.get("tts_volume", 100)))) / 100.0
+                sd.play(np.clip(np.asarray(x, dtype=np.float32) * vol, -1.0, 1.0), sr)
+            except Exception as e:
+                self.log.emit(f"⚠ Озвучка: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
     def stop_speech(self):
         """Оборвать ответ и закончить разговор: дальше снова только со слова-обращения."""
         self.cancel.set()
+        if self._pipe is not None:
+            self._pipe.abort()
         sd.stop()
         self.await_until = 0.0
         self.state.emit("Остановлено. " + self.idle_text())

@@ -5,3 +5,6 @@ vosk
 comtypes
 # мини-браузер для поиска помощника (Chromium); без него поиск идёт через Bing без окна
 PySide6-WebEngine
+# озвучка Silero (качественная нейросеть, русский, на процессоре): pip install torch --index-url https://download.pytorch.org/whl/cpu
+# torch не обязателен: без него помощник говорит голосом Windows. Модель (~60 МБ) скачивается сама в models\silero
+num2words

@@ -15,14 +15,15 @@ from ctypes import wintypes
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QDir, QLockFile, QPropertyAnimation, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QTextCharFormat
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-    QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QScrollArea, QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 import assistant as AS
+import tts_silero
 from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices, list_vosk
 from hotkeys import InputHook, binding_text
 
@@ -596,7 +597,10 @@ class MainWindow(QWidget):
         self.s = settings
         self.setWindowTitle("VoiceDetector — тише!")
         self.setWindowIcon(make_icon())
-        self.setMinimumWidth(480)
+        # окно шире, чем выше; не выше доступной области экрана (панель задач не перекрывает)
+        scr = QApplication.primaryScreen().availableGeometry()
+        self.setMinimumWidth(min(900, scr.width() - 20))
+        self.resize(min(980, scr.width() - 20), min(640, scr.height() - 60))
 
         self.audio = Audio()
         self.overlay = Overlay()
@@ -610,22 +614,41 @@ class MainWindow(QWidget):
         self.tray_notified = False
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(4)
         tabs = QTabWidget()
         root.addWidget(tabs)
         voice_page = QWidget()
         lay = QVBoxLayout(voice_page)
-        tabs.addTab(voice_page, "Громкость")
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+        # вкладки в прокрутке: на низком экране содержимое не уезжает за край окна
+        tabs.addTab(self._scroll(voice_page), "Громкость")
         tabs.addTab(self._build_reminders_tab(), "Напоминания")
-        tabs.addTab(self._build_presence_tab(), "Присутствие")
-        tabs.addTab(self._build_assistant_tab(), "Помощник")
+        tabs.addTab(self._scroll(self._build_presence_tab()), "Присутствие")
+        tabs.addTab(self._scroll(self._build_assistant_tab()), "Помощник")
 
+        # верхняя строка: включено, звуковой сигнал, автозапуск
+        trow = QHBoxLayout()
         self.enabled = QCheckBox("Включено")
         self.enabled.setChecked(self.s["enabled"])
         self.enabled.toggled.connect(self._on_enabled)
-        lay.addWidget(self.enabled)
+        trow.addWidget(self.enabled)
 
-        lay.addWidget(QLabel("Микрофон:"))
+        self.beep = QCheckBox("Звуковой сигнал")
+        self.beep.setChecked(self.s["beep"])
+        self.beep.toggled.connect(self._on_beep)
+        trow.addWidget(self.beep)
+
+        self.auto = QCheckBox("Запускать вместе с Windows")
+        self.auto.setChecked(self.s["autostart"])
+        self.auto.toggled.connect(self._on_auto)
+        trow.addWidget(self.auto)
+        trow.addStretch(1)
+        lay.addLayout(trow)
+
         mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("Микрофон:"))
         self.combo = QComboBox()
         self._fill_devices()
         self.combo.currentIndexChanged.connect(self._on_device)
@@ -636,48 +659,56 @@ class MainWindow(QWidget):
         mrow.addWidget(b_ref)
         lay.addLayout(mrow)
 
-        lay.addWidget(QLabel("Текущая громкость (белая черта — порог):"))
+        lrow = QHBoxLayout()
+        lrow.addWidget(QLabel("Текущая громкость (белая черта — порог):"))
+        self.level_lbl = QLabel("")
+        lrow.addWidget(self.level_lbl, 1)
+        lay.addLayout(lrow)
         self.meter = Meter()
         lay.addWidget(self.meter)
-        self.level_lbl = QLabel("")
-        lay.addWidget(self.level_lbl)
 
+        # четыре ползунка по два в строку: подпись со значением над ползунком
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(2)
         self.thr_lbl = QLabel()
-        lay.addWidget(self.thr_lbl)
         self.thr_sl = QSlider(Qt.Horizontal)
         self.thr_sl.setRange(-70, -5)
         self.thr_sl.setValue(int(self.s["threshold"]))
         self.thr_sl.valueChanged.connect(self._on_thr)
-        lay.addWidget(self.thr_sl)
 
         self.scr_lbl = QLabel()
-        lay.addWidget(self.scr_lbl)
         self.scr_sl = QSlider(Qt.Horizontal)
         self.scr_sl.setRange(-67, 0)
         self.scr_sl.setValue(int(self.s["scream_threshold"]))
         self.scr_sl.valueChanged.connect(self._on_scream)
-        lay.addWidget(self.scr_sl)
 
         self.delay_lbl = QLabel()
-        lay.addWidget(self.delay_lbl)
         self.delay_sl = QSlider(Qt.Horizontal)
         self.delay_sl.setRange(100, 2000)
         self.delay_sl.setSingleStep(50)
         self.delay_sl.setPageStep(100)
         self.delay_sl.setValue(int(self.s["delay"]))
         self.delay_sl.valueChanged.connect(self._on_delay)
-        lay.addWidget(self.delay_sl)
 
         self.hold_lbl = QLabel()
-        lay.addWidget(self.hold_lbl)
         self.hold_sl = QSlider(Qt.Horizontal)
         self.hold_sl.setRange(300, 5000)
         self.hold_sl.setSingleStep(100)
         self.hold_sl.setPageStep(500)
         self.hold_sl.setValue(int(self.s["hold"]))
         self.hold_sl.valueChanged.connect(self._on_hold)
-        lay.addWidget(self.hold_sl)
 
+        for i, (lbl, sl) in enumerate(((self.thr_lbl, self.thr_sl), (self.scr_lbl, self.scr_sl),
+                                       (self.delay_lbl, self.delay_sl), (self.hold_lbl, self.hold_sl))):
+            r, c = divmod(i, 2)
+            grid.addWidget(lbl, r * 2, c)
+            grid.addWidget(sl, r * 2 + 1, c)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+
+        # счётчик, сброс и калибровка в одной строке
         row = QHBoxLayout()
         self.count_lbl = QLabel()
         self.count_lbl.setStyleSheet("font-weight:bold")
@@ -685,27 +716,17 @@ class MainWindow(QWidget):
         reset_btn = QPushButton("Сбросить счётчик")
         reset_btn.clicked.connect(self._reset_count)
         row.addWidget(reset_btn)
-        lay.addLayout(row)
-        self._show_count()
-
         self.cal_btn = QPushButton("Калибровка порога")
         self.cal_btn.clicked.connect(self._start_cal)
-        lay.addWidget(self.cal_btn)
-
-        self.beep = QCheckBox("Звуковой сигнал")
-        self.beep.setChecked(self.s["beep"])
-        self.beep.toggled.connect(self._on_beep)
-        lay.addWidget(self.beep)
-
-        self.auto = QCheckBox("Запускать вместе с Windows")
-        self.auto.setChecked(self.s["autostart"])
-        self.auto.toggled.connect(self._on_auto)
-        lay.addWidget(self.auto)
+        row.addWidget(self.cal_btn)
+        lay.addLayout(row)
+        self._show_count()
 
         self.status = QLabel("")
         self.status.setStyleSheet("color:#e05555")
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
+        lay.addStretch(1)
 
         self._on_thr(self.thr_sl.value())
         self._on_delay(self.delay_sl.value())
@@ -741,19 +762,31 @@ class MainWindow(QWidget):
         self.asst = Assistant(self.a, lambda: save_settings(self.s), SETTINGS_DIR)
         page = QWidget()
         v = QVBoxLayout(page)
+        v.setContentsMargins(6, 6, 6, 6)
+        v.setSpacing(4)
+
+        # настройки — таблица в две колонки: [подпись | поле] [подпись | поле]; ячейки копятся по ключам,
+        # а порядок строк задаётся в одном месте ниже (grid_fill)
+        cells = {}
+
+        def cell(key, label, w):
+            cells[key] = (label, w)
+
+        r_top = QHBoxLayout()
+        r_top.setSpacing(8)
+        v.addLayout(r_top)
 
         self.as_chk = QCheckBox("Включить помощника (слушать слово-активацию)")
         self.as_chk.setChecked(bool(self.a["enabled"]))
         self.as_chk.toggled.connect(self._as_enabled)
-        v.addWidget(self.as_chk)
+        r_top.addWidget(self.as_chk)
 
         self.as_ready = QLabel(self.asst.ready_text())
         self.as_ready.setStyleSheet("padding:6px; border:1px solid palette(mid); border-radius:4px")
         self.as_ready.setWordWrap(True)
-        v.addWidget(self.as_ready)
+        r_top.addWidget(self.as_ready, 1)
         self.asst.ready.connect(self.as_ready.setText)
 
-        form = QFormLayout()
         self.as_mode = QComboBox()
         for label, mode in (("Слово-активация", "wake"), ("Кнопка: зажал — говоришь, отпустил — отправил", "ptt"),
                             ("Слово и кнопка", "both")):
@@ -762,11 +795,22 @@ class MainWindow(QWidget):
         self.as_mode.setToolTip("«Кнопка»: распознавание спит, пока кнопка не зажата (экономит батарею); "
                                 "прервать ответ — нажать кнопку.")
         self.as_mode.currentIndexChanged.connect(self._as_mode_changed)
-        form.addRow("Активация:", self.as_mode)
+        cell("mode", "Активация:", self.as_mode)
 
         self.as_wake = QLineEdit(self.a["wake_word"])
+        self.as_wake.setToolTip("Можно несколько через запятую: «бот, бота, робот». Сработает любое. "
+                                "Лучше слова из 2–3 слогов, не похожие на частые («бот» Vosk часто слышит как «вот»)")
         self.as_wake.editingFinished.connect(self._as_wake)
-        form.addRow("Слово-активация:", self.as_wake)
+        cell("wake", "Слово-активация:", self.as_wake)
+
+        self.as_wreply = QLineEdit(self.a.get("wake_reply", "Да?"))
+        self.as_wreply.setPlaceholderText("пусто — короткий писк")
+        self.as_wreply.setToolTip("Что помощник говорит, когда услышал только слово-обращение и ждёт команду. "
+                                  "Несколько через запятую — каждый раз случайное: «Да?, А?, Слушаю». "
+                                  "Говорит озвучка, а не модель, поэтому сразу")
+        self.as_wreply.editingFinished.connect(
+            lambda: self._as_set("wake_reply", self.as_wreply.text().strip()))
+        cell("reply", "Отклик:", self.as_wreply)
 
         krow = QHBoxLayout()
         self.as_key = QLabel(binding_text(self.a.get("ptt_key")))
@@ -779,11 +823,11 @@ class MainWindow(QWidget):
         b_kclr = QPushButton("Сбросить")
         b_kclr.clicked.connect(lambda: self._as_key_captured(None, clear=True))
         krow.addWidget(b_kclr)
-        form.addRow("Кнопка:", krow)
+        cell("key", "Кнопка:", krow)
         self.as_key_block = QCheckBox("Не передавать кнопку другим программам (например, «назад» в браузере)")
         self.as_key_block.setChecked(bool(self.a.get("ptt_block", True)))
         self.as_key_block.toggled.connect(self._as_key_block)
-        form.addRow("", self.as_key_block)
+        cell("keyblock", "", self.as_key_block)
 
         self.hook = InputHook()
         self.hook.binding = self.a.get("ptt_key")
@@ -802,18 +846,18 @@ class MainWindow(QWidget):
                                   "окно. «Стоп», «хватит», «молчи»… заканчивают разговор сразу.")
         self.as_follow.setValue(int(self.a.get("follow_up", 60)))
         self.as_follow.valueChanged.connect(lambda x: self._as_set("follow_up", x))
-        form.addRow("Разговор без слова:", self.as_follow)
+        cell("follow", "Разговор без слова:", self.as_follow)
 
         mrow = QHBoxLayout()
         self.as_model = QComboBox()
-        self.as_model.setMinimumWidth(260)
+        self.as_model.setMinimumWidth(200)
         self._as_fill_models()
         self.as_model.currentIndexChanged.connect(self._as_model_changed)
         mrow.addWidget(self.as_model, 1)
         browse = QPushButton("Обзор…")
         browse.clicked.connect(self._as_browse)
         mrow.addWidget(browse)
-        form.addRow("Модель:", mrow)
+        cell("model", "Модель:", mrow)
 
         self.as_vosk = QComboBox()
         self.as_vosk.setToolTip("Модель распознавания речи (Vosk) из папки models. Large быстрая — та же большая "
@@ -824,7 +868,7 @@ class MainWindow(QWidget):
         cur = self.as_vosk.findData(self.a.get("vosk_model") or "")
         self.as_vosk.setCurrentIndex(max(0, cur))
         self.as_vosk.currentIndexChanged.connect(self._as_vosk_changed)
-        form.addRow("Распознавание:", self.as_vosk)
+        cell("vosk", "Распознавание:", self.as_vosk)
 
         microw = QHBoxLayout()
         self.as_mic = QComboBox()
@@ -837,7 +881,7 @@ class MainWindow(QWidget):
         b_mref.setToolTip("Заново найти микрофоны (если подключил или отключил устройство)")
         b_mref.clicked.connect(self._refresh_mics)
         microw.addWidget(b_mref)
-        form.addRow("Микрофон:", microw)
+        cell("mic", "Микрофон:", microw)
 
         self.as_ctx = QSpinBox()
         self.as_ctx.setRange(2048, 32768)
@@ -845,41 +889,36 @@ class MainWindow(QWidget):
         self.as_ctx.setSuffix(" токенов")
         self.as_ctx.setValue(int(self.a["ctx"]))
         self.as_ctx.editingFinished.connect(self._as_ctx)
-        form.addRow("Контекст:", self.as_ctx)
+        cell("ctx", "Контекст:", self.as_ctx)
 
         self.as_hist = QSpinBox()
         self.as_hist.setRange(0, 50)
         self.as_hist.setSuffix(" обменов")
         self.as_hist.setValue(int(self.a["history"]))
         self.as_hist.valueChanged.connect(lambda x: self._as_set("history", x))
-        form.addRow("Помнить:", self.as_hist)
+        cell("hist", "Помнить:", self.as_hist)
 
         self.as_idle = QSpinBox()
         self.as_idle.setRange(0, 240)
         self.as_idle.setSuffix(" мин (0 = никогда)")
         self.as_idle.setValue(int(self.a["idle_unload"]))
         self.as_idle.valueChanged.connect(lambda x: self._as_set("idle_unload", x))
-        form.addRow("Выгружать при простое:", self.as_idle)
+        cell("idle", "Выгружать при простое:", self.as_idle)
 
-        lrow = QHBoxLayout()
         self.as_steps = QSpinBox()
         self.as_steps.setRange(1, 20)
-        self.as_steps.setPrefix("шагов ")
         self.as_steps.setToolTip("Сколько раз модель может обратиться к инструментам (поиск, запуск) за один вопрос")
         self.as_steps.setValue(int(self.a["max_steps"]))
         self.as_steps.valueChanged.connect(lambda x: self._as_set("max_steps", x))
-        lrow.addWidget(self.as_steps)
+        cell("steps", "Шагов за вопрос:", self.as_steps)
         self.as_maxtok = QSpinBox()
         self.as_maxtok.setRange(50, 4096)
         self.as_maxtok.setSingleStep(50)
-        self.as_maxtok.setPrefix("ответ до ")
         self.as_maxtok.setSuffix(" токенов")
         self.as_maxtok.setToolTip("Максимальный размер ответа модели; ~1 токен ≈ 3-4 буквы русского текста")
         self.as_maxtok.setValue(int(self.a["max_tokens"]))
         self.as_maxtok.valueChanged.connect(lambda x: self._as_set("max_tokens", x))
-        lrow.addWidget(self.as_maxtok)
-        lrow.addStretch(1)
-        form.addRow("Лимиты:", lrow)
+        cell("maxtok", "Размер ответа до:", self.as_maxtok)
 
         # поиск в интернете: мини-браузер на Chromium с выбором поисковика или Bing без окна
         srow = QHBoxLayout()
@@ -900,7 +939,6 @@ class MainWindow(QWidget):
         self.as_bshow.setToolTip("Во время поиска показывать маленькое окно браузера (без перехвата фокуса)")
         self.as_bshow.setChecked(bool(self.a.get("browser_show", True)))
         self.as_bshow.toggled.connect(self._as_bshow)
-        srow.addWidget(self.as_bshow)
         b_open = QPushButton("Открыть браузер")
         b_open.setToolTip("Открыть мини-браузер: пройти проверку, войти в аккаунт поисковика, посмотреть поиск")
         b_open.clicked.connect(lambda: self.browser and self.browser.open(self.a.get("search", "google")))
@@ -909,16 +947,15 @@ class MainWindow(QWidget):
             self.as_bshow.setEnabled(False)
             b_open.setEnabled(False)
             self.as_search.setToolTip("Мини-браузер недоступен: нет пакета PySide6-WebEngine")
-        form.addRow("Поиск:", srow)
+        cell("search", "Поиск:", srow)
+        cell("bshow", "", self.as_bshow)
 
-        brow = QHBoxLayout()
         self.as_btext = QCheckBox("Фоновый поиск только текстом")
         self.as_btext.setToolTip("Страница поиска не грузит картинки, видео, звук, шрифты, оформление и рекламу: "
                                  "помощнику нужен только текст. Если поисковик просит проверку, она грузится целиком")
         self.as_btext.setChecked(bool(self.a.get("browser_text", True)))
         self.as_btext.toggled.connect(self._as_btext)
-        brow.addWidget(self.as_btext)
-        brow.addWidget(QLabel("Открытые сайты:"))
+        cell("btext", "", self.as_btext)
         self.as_bmobile = QComboBox()
         self.as_bmobile.addItem("Мобильная версия", True)
         self.as_bmobile.addItem("Настольная версия", False)
@@ -926,13 +963,11 @@ class MainWindow(QWidget):
                                    "версии легче и грузятся быстрее")
         self.as_bmobile.setCurrentIndex(0 if self.a.get("browser_mobile", True) else 1)
         self.as_bmobile.currentIndexChanged.connect(self._as_bmobile)
-        brow.addWidget(self.as_bmobile)
-        brow.addStretch(1)
+        cell("bmobile", "Открытые сайты:", self.as_bmobile)
         if BR is None:
             self.as_btext.setEnabled(False)
             self.as_bmobile.setEnabled(False)
-        form.addRow("Мини-браузер:", brow)
-
+        
         self.browser = None
         if BR is not None:
             self.browser = BR.MiniBrowser(os.path.join(SETTINGS_DIR, "browser"))
@@ -944,33 +979,44 @@ class MainWindow(QWidget):
                                                                         QSystemTrayIcon.Warning, 8000))
             AS.BROWSER = self.browser
 
-        rrow = QHBoxLayout()
         self.as_think = QCheckBox("Рассуждать")
         self.as_think.setToolTip("Модель сначала думает, потом отвечает: умнее, но дольше. Работает только у "
                                  "моделей с рассуждениями (Qwen3.5, gpt-oss, *Thinking); Qwen3-4B-Instruct не умеет")
         self.as_think.setChecked(bool(self.a["reasoning"]))
-        rrow.addWidget(self.as_think)
+        cell("think", "Рассуждения:", self.as_think)
         self.as_budget = QSpinBox()
         self.as_budget.setRange(0, 16384)
         self.as_budget.setSingleStep(256)
-        self.as_budget.setPrefix("бюджет ")
         self.as_budget.setSuffix(" токенов")
-        self.as_budget.setSpecialValueText("бюджет без лимита")
+        self.as_budget.setSpecialValueText("без лимита")
         self.as_budget.setToolTip("Сколько токенов модель может потратить на рассуждение за шаг; 0 — без лимита")
         self.as_budget.setValue(int(self.a["reasoning_budget"]))
         self.as_budget.setEnabled(self.as_think.isChecked())
         self.as_budget.valueChanged.connect(lambda x: self._as_set("reasoning_budget", x))
-        rrow.addWidget(self.as_budget)
-        rrow.addStretch(1)
+        cell("budget", "Бюджет рассуждений:", self.as_budget)
 
         def think_toggled(on):
             self._as_set("reasoning", on)
             self.as_budget.setEnabled(on)
         self.as_think.toggled.connect(think_toggled)
-        form.addRow("Рассуждения:", rrow)
+        
+        # движок озвучки: Silero (нейросеть, качественнее) или голоса Windows (мгновенные); голос зависит от движка
+        self.as_engine = QComboBox()
+        self.as_engine.addItem("Silero (качественно, без интернета)", "silero")
+        self.as_engine.addItem("Голос Windows (быстро)", "windows")
+        self.as_engine.setToolTip("Silero: русская нейросеть на процессоре; первый запуск скачивает модель (~60 МБ) "
+                                  "и нужен torch: pip install torch --index-url https://download.pytorch.org/whl/cpu. "
+                                  "Нет torch — помощник сам говорит голосом Windows.")
+        self.as_engine.setCurrentIndex(max(0, self.as_engine.findData(self.a.get("tts_engine", "silero"))))
+        cell("tts", "Озвучка:", self.as_engine)
+        self.as_tstream = QCheckBox("Говорить по ходу ответа")
+        self.as_tstream.setToolTip("Предложения озвучиваются, пока модель ещё пишет ответ: первый звук раньше. "
+                                   "Выключено: говорит после того, как ответ готов целиком.")
+        self.as_tstream.setChecked(bool(self.a.get("tts_stream", True)))
+        self.as_tstream.toggled.connect(lambda x: self._as_set("tts_stream", x))
+        cell("tstream", "", self.as_tstream)
 
-        vrow = QHBoxLayout()
-        self.as_voice = QComboBox()
+        self.as_voice = QComboBox()  # голоса Windows
         voices = list_voices()
         self.as_voice.addItem("(русский по умолчанию)", "")
         for d in voices:
@@ -978,32 +1024,91 @@ class MainWindow(QWidget):
         i = self.as_voice.findData(self.a["voice"])
         self.as_voice.setCurrentIndex(max(0, i))
         self.as_voice.currentIndexChanged.connect(lambda _: self._as_set("voice", self.as_voice.currentData()))
+        self.as_svoice = QComboBox()  # голоса Silero
+        for vid, vname in tts_silero.VOICES:
+            self.as_svoice.addItem(f"{vname} ({vid})", vid)
+        self.as_svoice.setCurrentIndex(max(0, self.as_svoice.findData(self.a.get("silero_voice", "xenia"))))
+        self.as_svoice.currentIndexChanged.connect(
+            lambda _: (self._as_set("silero_voice", self.as_svoice.currentData()), self.asst.reset_tts()))
+        b_say = QToolButton()
+        b_say.setText("▶")
+        b_say.setToolTip("Прослушать выбранный голос")
+        b_say.clicked.connect(lambda: self.asst.speak_sample())
+        vrow = QHBoxLayout()
+        vrow.setSpacing(4)
         vrow.addWidget(self.as_voice, 1)
+        vrow.addWidget(self.as_svoice, 1)
+        vrow.addWidget(b_say)
+
+        def engine_changed(_=None):
+            silero = self.as_engine.currentData() == "silero"
+            self.as_svoice.setVisible(silero)
+            self.as_voice.setVisible(not silero)
+        self.as_engine.currentIndexChanged.connect(
+            lambda _: (self._as_set("tts_engine", self.as_engine.currentData()), self.asst.reset_tts(),
+                       engine_changed()))
+        # до размещения в окне виджеты без родителя показывать нельзя (всплывут отдельными окнами): только прячем лишний
+        (self.as_voice if self.as_engine.currentData() == "silero" else self.as_svoice).hide()
+        cell("voice", "Голос:", vrow)
         self.as_rate = QSpinBox()
+        self.as_rate.setToolTip("-10..10. Голос Windows: плавно. Silero: пять ступеней (очень медленно, медленно, "
+                                "обычно, быстро, очень быстро)")
         self.as_rate.setRange(-10, 10)
-        self.as_rate.setPrefix("скорость ")
         self.as_rate.setValue(int(self.a["rate"]))
         self.as_rate.valueChanged.connect(lambda x: self._as_set("rate", x))
-        vrow.addWidget(self.as_rate)
-        form.addRow("Голос:", vrow)
+        cell("rate", "Скорость речи:", self.as_rate)
 
-        form.addRow("Чувствительность:", self._as_slider(
-            "mic_sens", 0, 100, 5, lambda x: f"{x} %  (порог {gate_db(x):.0f} дБ; ниже — громче говорить)"))
-        form.addRow("Ждать после речи:", self._as_slider(
-            "send_delay", 0, 3000, 100, lambda x: f"{x / 1000:.1f} с перед отправкой модели"))
-        form.addRow("Громкость голоса:", self._as_slider("tts_volume", 0, 150, 5, lambda x: f"{x} %"))
         self.as_barge = QCheckBox("Замолкать, когда начинаю говорить")
         self.as_barge.setToolTip("Заговорил во время ответа: озвучка обрывается, сказанное станет новой командой "
                                  "без слова-обращения. Стоп-слова («стоп», «хватит», «молчи», «замолкни», «заткнись», "
                                  "«не говори»…) работают всегда. Свой голос из колонок помощник отсеивает по словам ответа.")
         self.as_barge.setChecked(bool(self.a.get("barge_in", True)))
         self.as_barge.toggled.connect(lambda x: self._as_set("barge_in", x))
-        form.addRow("Перебивание:", self.as_barge)
-        v.addLayout(form)
+        cell("barge", "", self.as_barge)
+
+        # длинные подписи в списках не должны раздвигать окно шире экрана: список сжимается, полный текст — в выпадашке
+        for cb in (self.as_mode, self.as_model, self.as_vosk, self.as_mic, self.as_voice, self.as_svoice, self.as_engine,
+                   self.as_search, self.as_bmobile):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(14)
+
+        left = ("mode", "wake", "reply", "key", "keyblock", "follow", "barge", "mic", "tts", "tstream", "voice", "rate", "think", "budget")
+        right = ("model", "vosk", "ctx", "hist", "idle", "steps", "maxtok", "search", "bshow", "btext", "bmobile")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(8)
+        for col0, keys in ((0, left), (2, right)):
+            for r, key in enumerate(keys):
+                label, w = cells[key]
+                lb = QLabel(label)
+                lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if col0:
+                    lb.setContentsMargins(24, 0, 0, 0)  # просвет между колонками
+                grid.addWidget(lb, r, col0)
+                if isinstance(w, QWidget):
+                    grid.addWidget(w, r, col0 + 1)
+                else:
+                    grid.addLayout(w, r, col0 + 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        v.addLayout(grid)
+
+        # три ползунка в одну строку: подпись со значением над каждым
+        r_sl = QHBoxLayout()
+        r_sl.setSpacing(16)
+        r_sl.addLayout(self._as_slider(
+            "mic_sens", 0, 100, 5, lambda x: f"{x} %  (порог {gate_db(x):.0f} дБ; ниже — громче говорить)",
+            "Чувствительность:"), 1)
+        r_sl.addLayout(self._as_slider(
+            "send_delay", 0, 3000, 100, lambda x: f"{x / 1000:.1f} с перед отправкой модели", "Ждать после речи:"), 1)
+        r_sl.addLayout(self._as_slider("tts_volume", 0, 150, 5, lambda x: f"{x} %", "Громкость голоса:"), 1)
+        v.addLayout(r_sl)
+
 
         v.addWidget(QLabel("Системный промпт:"))
         self.as_prompt = QPlainTextEdit(self.a["system_prompt"])
-        self.as_prompt.setFixedHeight(70)
+        self.as_prompt.setFixedHeight(54)
         self.as_prompt.textChanged.connect(lambda: self._as_set("system_prompt", self.as_prompt.toPlainText()))
         v.addWidget(self.as_prompt)
 
@@ -1012,10 +1117,51 @@ class MainWindow(QWidget):
         self.as_state.setWordWrap(True)
         v.addWidget(self.as_state)
 
+        # ---- панель «Модель»: одна строка состояния и скорости, контекст полоской (видна всегда)
+        lrow2 = QHBoxLayout()
+        lrow2.setSpacing(14)
+        self.as_live_state = QLabel("🟢 готово")
+        self.as_live_state.setStyleSheet("font-weight:bold")
+        self.as_live_state.setMinimumWidth(190)
+        lrow2.addWidget(self.as_live_state)
+        self.as_live_gen = QLabel("Генерация: — ток/с")
+        self.as_live_gen.setToolTip("Скорость, с которой модель пишет ответ (токенов в секунду)")
+        lrow2.addWidget(self.as_live_gen)
+        self.as_live_read = QLabel("Чтение: — ток/с")
+        self.as_live_read.setToolTip("Скорость, с которой модель читает вопрос и историю (токенов в секунду), "
+                                     "в скобках — сколько токенов прочитано")
+        lrow2.addWidget(self.as_live_read)
+        self.as_live_time = QLabel("Время: — с")
+        lrow2.addWidget(self.as_live_time)
+        lrow2.addStretch(1)
+        self.as_live_ctx = QProgressBar()
+        self.as_live_ctx.setToolTip("Сколько контекста модели занято: вопрос, история и ответ")
+        self.as_live_ctx.setFixedSize(190, 16)
+        self.as_live_ctx.setRange(0, max(1, int(self.a["ctx"])))
+        self.as_live_ctx.setValue(0)
+        self.as_live_ctx.setFormat(f"0 / {self._k(int(self.a['ctx']))}")
+        lrow2.addWidget(self.as_live_ctx)
+        v.addLayout(lrow2)
+        self._live_t0 = 0.0     # начало текущего вопроса (для «Время»)
+        self._live_phase = "idle"
+
+        # ---- сворачиваемый «Живой вывод»: рассуждения серым, ответ обычным
+        self.as_live_text = QPlainTextEdit()
+        self.as_live_text.setReadOnly(True)
+        self.as_live_text.setFixedHeight(92)  # ~5 строк
+        self.as_live_text.setPlaceholderText("Здесь появляется текст, пока модель думает и пишет")
+        self.as_live_box = self._collapsible(v, "Живой вывод", "live_open", self.as_live_text)
+
+        # ---- сворачиваемый «Диалог»: журнал и строка вопроса
+        chat = QWidget()
+        cl = QVBoxLayout(chat)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(4)
         self.as_log = QPlainTextEdit()
         self.as_log.setReadOnly(True)
         self.as_log.setMaximumBlockCount(500)
-        v.addWidget(self.as_log, 1)
+        self.as_log.setMinimumHeight(110)
+        cl.addWidget(self.as_log, 1)
 
         qrow = QHBoxLayout()
         self.as_input = QLineEdit()
@@ -1028,12 +1174,108 @@ class MainWindow(QWidget):
         b_clear = QPushButton("Забыть разговор")
         b_clear.clicked.connect(self._as_clear)
         qrow.addWidget(b_clear)
-        v.addLayout(qrow)
+        cl.addLayout(qrow)
+        self.as_chat_box = self._collapsible(v, "Диалог", "chat_open", chat, stretch=1)
 
         self.asst.log.connect(self.as_log.appendPlainText)
         self.asst.log.connect(self._as_logfile)
         self.asst.state.connect(self.as_state.setText)
+        self.asst.llm_live.connect(self._as_live)  # из потока ответа: очередь Qt, окно не блокируется
         return page
+
+    @staticmethod
+    def _k(n):
+        """Токены коротко: 3277 -> «3.2K», 16384 -> «16K»."""
+        k = n / 1024
+        return f"{k:.0f}K" if abs(k - round(k)) < 0.05 else f"{k:.1f}K"
+
+    @staticmethod
+    def _scroll(page):
+        """Вкладка в прокрутке: на низком экране содержимое не уезжает за низ окна."""
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setWidget(page)
+        return sc
+
+    def _collapsible(self, layout, title, key, content, stretch=0):
+        """Сворачиваемый блок: кнопка-заголовок «▸ / ▾ Название» и контейнер. Состояние — в настройках помощника
+        (ключ key), по умолчанию свёрнут. Возвращает кнопку-заголовок."""
+        btn = QToolButton()
+        btn.setCheckable(True)
+        btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        btn.setAutoRaise(True)
+        btn.setStyleSheet("QToolButton { font-weight:bold; padding:2px 4px }")
+        head = QHBoxLayout()
+        head.addWidget(btn)
+        head.addStretch(1)
+        layout.addLayout(head)
+        layout.addWidget(content, stretch)
+
+        def apply(on):
+            btn.setText(("▾ " if on else "▸ ") + title)
+            content.setVisible(on)
+
+        def toggled(on):
+            apply(on)
+            self._as_set(key, on)
+        btn.setChecked(bool(self.a.get(key, False)))
+        apply(btn.isChecked())
+        btn.toggled.connect(toggled)
+        return btn
+
+    # ---- живая панель модели
+    def _as_live(self, d):
+        """Ход ответа модели (сигнал Assistant.llm_live): состояние, скорость, контекст и живой текст."""
+        ph = d.get("phase") or "idle"
+        if ph == "loading":
+            self.as_live_state.setText("⏳ загрузка модели…")
+            self._live_phase = ph
+            return
+        if ph == "idle":
+            self.as_live_state.setText("🟢 готово")  # цифры последнего ответа остаются на экране
+            self._live_phase = ph
+            return
+        now = time.time()
+        if self._live_phase in ("idle", "loading"):  # начался новый вопрос
+            self._live_t0 = now
+        step = int(d.get("step") or 1)
+        tail = f"  · шаг {step}/{d.get('steps')}" if step > 1 else ""
+        if ph == "tool_run":
+            self.as_live_state.setText(f"🔧 инструмент: {d.get('tool') or '?'}{tail}")
+            self.as_live_time.setText(f"Время: {now - self._live_t0:.1f} с")
+            self._live_phase = ph
+            return
+        names = {"prompt": "📥 читает вопрос", "think": "💭 думает", "write": "✍ пишет",
+                 "tool": "🔧 готовит вызов инструмента", "done": "🟢 готово"}
+        self.as_live_state.setText(names.get(ph, ph) + tail)
+        if ph == "prompt" and self._live_phase != "prompt":
+            self.as_live_text.clear()  # новый шаг модели: живой текст начинается заново
+        self._live_phase = ph
+        gen, rd = d.get("tps") or 0, d.get("prompt_tps") or 0
+        self.as_live_gen.setText(f"Генерация: {gen:.1f} ток/с" if gen else "Генерация: — ток/с")
+        self.as_live_read.setText(f"Чтение: {rd:.0f} ток/с ({d.get('prompt_n') or 0} ток)" if rd
+                                  else "Чтение: — ток/с")
+        self.as_live_time.setText(f"Время: {now - self._live_t0:.1f} с")
+        cmax = int(d.get("ctx_max") or self.a.get("ctx") or 0) or 1
+        used = int(d.get("ctx_used") or 0)
+        self.as_live_ctx.setRange(0, cmax)
+        self.as_live_ctx.setValue(min(used, cmax))
+        self.as_live_ctx.setFormat(f"{self._k(used)} / {self._k(cmax)}")
+        if self.as_live_text.isVisible():  # свёрнутый блок не перерисовываем
+            rc, ct = (d.get("reasoning") or "")[-3000:], (d.get("content") or "")[-3000:]
+            ed = self.as_live_text
+            ed.setUpdatesEnabled(False)
+            ed.clear()
+            cur = ed.textCursor()
+            if rc:
+                gray = QTextCharFormat()
+                gray.setForeground(QColor(130, 130, 130))
+                cur.insertText("💭 " + rc + ("\n\n" if ct else ""), gray)
+            if ct:
+                cur.insertText(ct, QTextCharFormat())
+            ed.setUpdatesEnabled(True)
+            ed.verticalScrollBar().setValue(ed.verticalScrollBar().maximum())
 
     def _as_logfile(self, line):
         """Журнал помощника ещё и в файл assistant.log в папке настроек (старый — в assistant.log.1)."""
@@ -1047,23 +1289,33 @@ class MainWindow(QWidget):
         except OSError:
             pass
 
-    def _as_slider(self, key, lo, hi, step, fmt):
-        """Ползунок настройки помощника с подписью значения; сохраняется сразу."""
-        box = QHBoxLayout()
+    def _as_slider(self, key, lo, hi, step, fmt, title=""):
+        """Ползунок настройки помощника с подписью значения; сохраняется сразу. С title — подпись над ползунком
+        (для ряда из нескольких ползунков), без — подпись справа."""
+        box = QVBoxLayout() if title else QHBoxLayout()
+        box.setSpacing(2)
         sl = QSlider(Qt.Horizontal)
         sl.setRange(lo, hi)
         sl.setSingleStep(step)
         sl.setPageStep(step * 2)
         sl.setValue(int(self.a[key]))
-        lbl = QLabel(fmt(sl.value()))
-        lbl.setMinimumWidth(150)
+        pre = (title + " ") if title else ""
+        lbl = QLabel(pre + fmt(sl.value()))
+        if title:
+            lbl.setWordWrap(True)
+        else:
+            lbl.setMinimumWidth(150)
 
         def changed(x):
-            lbl.setText(fmt(x))
+            lbl.setText(pre + fmt(x))
             self._as_set(key, x)
         sl.valueChanged.connect(changed)
-        box.addWidget(sl, 1)
-        box.addWidget(lbl)
+        if title:
+            box.addWidget(lbl)
+            box.addWidget(sl)
+        else:
+            box.addWidget(sl, 1)
+            box.addWidget(lbl)
         return box
 
     def _mic_index(self):
@@ -1184,7 +1436,7 @@ class MainWindow(QWidget):
         self._hook_sync()
 
     def _as_wake(self):
-        w = self.as_wake.text().strip().lower()
+        w = ", ".join(p.strip() for p in self.as_wake.text().lower().split(",") if p.strip())
         if w and w != self.a["wake_word"]:
             self._as_set("wake_word", w)
 
@@ -1442,7 +1694,7 @@ class MainWindow(QWidget):
         self.tray.show()
         self.asst.ready.connect(self._tray_ready)
         self.asst.all_ready.connect(lambda: self.tray.showMessage(
-            "Помощник готов", f"Распознавание и модель загружены. Скажи «{self.a['wake_word']}» и вопрос.",
+            "Помощник готов", f"Распознавание и модель загружены. Скажи «{self.a['wake_word'].split(',')[0].strip()}» и вопрос.",
             QSystemTrayIcon.Information, 4000))
         self._tray_ready(self.asst.ready_text())
 
