@@ -1,6 +1,6 @@
 ---
 name: vd-tools
-description: Инструменты модели помощника (assistant.py) - TOOLS и HANDLERS, call_tool, текстовые вызовы для моделей без tools, PROMISE_RE, net_search и цепочка поисковиков, weather, datetime, browser_open, net_read, launch_app (меню Пуск, рабочий стол, параметры запуска), desktop_list, AppCatalog, open_url, open_folder, media (медиаклавиши, перемотка), system (громкость, микрофон, Wi-Fi, яркость, экран). Читать при добавлении или правке инструментов и поиска.
+description: Инструменты модели помощника (assistant.py) - TOOLS и HANDLERS, call_tool, текстовые вызовы для моделей без tools, PROMISE_RE, net_search и цепочка поисковиков, weather, datetime, browser_open, net_read, launch_app (меню Пуск, рабочий стол, параметры запуска), desktop_list, AppCatalog, open_url, open_folder, media (медиаклавиши, перемотка), system (громкость, микрофон, Wi-Fi, яркость, экран), clipboard_copy (буфер обмена). Читать при добавлении или правке инструментов и поиска.
 ---
 
 # vd-tools: инструменты модели
@@ -14,7 +14,7 @@ description: Инструменты модели помощника (assistant.p
 ## Каркас
 
 - `_fn(name, desc, props, req)` (`assistant.py`): описание одного инструмента в формате OpenAI function: `{"type": "function", "function": {name, description, parameters: {type: object, properties, required}}}`. `props` словарь `{арг: {"type": ..., "description": ...}}`, `req` список обязательных.
-- `TOOLS`: список описаний, уходит модели в `payload["tools"]` (описания по-английски, это инструкция для модели). Порядок: net_search, weather, datetime, browser_open, net_read, launch_app, desktop_list, open_url, browser_search, open_folder, media, system.
+- `TOOLS`: список описаний, уходит модели в `payload["tools"]` (описания по-английски, это инструкция для модели). Порядок: net_search, weather, datetime, browser_open, net_read, launch_app, desktop_list, open_url, browser_search, open_folder, media, system, clipboard_copy.
 - `HANDLERS`: словарь `имя -> функция t_*`. Имена в `TOOLS` и `HANDLERS` должны совпадать.
 - `ToolError` и `_arg(args, key)`: обязательный строковый аргумент, пустой даёт `ToolError("argument 'key' is required")`.
 - `call_tool(name, args)`: нет такого инструмента: `ERROR: there is no tool '...'. Available: ...` (модель отвечает сама). Результат `str(...)[:7000]`: обрезка до 7000 знаков. `ToolError` превращается в `ERROR: текст`, любое другое исключение в `ERROR: Тип: текст`. Аргументы не словарь заменяются на `{}`. Исключение наружу не выходит: ответ модели не рвётся.
@@ -121,6 +121,15 @@ description: Инструменты модели помощника (assistant.p
 - `brightness_up`, `brightness_down` (шаг 15 %), `brightness_set`: WMI `root/wmi`, `WmiMonitorBrightness.CurrentBrightness` и `WmiMonitorBrightnessMethods.WmiSetBrightness(Timeout, Brightness)` (скрипт `_PS_BRIGHT`). Работает для встроенного экрана ноутбука; внешний монитор WMI не видит (нужен DDC/CI, не сделано), ответ `brightness control is not available`.
 - `screen_off`: `PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER=0xF170, 2)`. PostMessage, а не SendMessage: широковещательный SendMessage ждёт все окна и может повиснуть. Экран будит любое движение мыши или клавиша.
 - `screen_on`: тот же `SC_MONITORPOWER` с `-1` плюс сдвиг мыши на 1 px туда-обратно (`mouse_event`), команда питания одна будит экран ненадёжно.
+
+### clipboard_copy (`t_clipboard_copy`)
+
+Аргумент `text`: ровно тот текст, который пользователь хочет вставить. Какой именно, решает модель по описанию в `TOOLS`: продиктованное после «скопируй» (исправить ошибки распознавания, пунктуация, заглавные, числа цифрами), кусок своего ответа или результата инструмента (адрес, телефон, ссылка, код, имя), весь последний ответ. Непонятно, что копировать: переспросить. Видит модель только последние реплики (настройка `hist`), давнее скопировать не сможет.
+
+- `_set_clipboard(text)`: WinAPI на ctypes (`OpenClipboard`, `EmptyClipboard`, `GlobalAlloc(GMEM_MOVEABLE)`, `SetClipboardData(CF_UNICODETEXT)`), не Qt: `QClipboard` можно трогать только из GUI-потока, а инструменты идут в рабочем потоке. `OpenClipboard` до 20 попыток по 50 мс (буфер держит другая программа), иначе `ToolError ... busy`. При неудаче `SetClipboardData` память освобождается `GlobalFree`, при успехе она принадлежит системе. Перевод строк приводится к `
+`.
+- Ответ модели: `copied N characters to the clipboard ... do not read the text aloud`.
+- Правило в `RULES`: «скопируй» / «в буфер обмена» означает clipboard_copy; запрет ссылок и цифр касается только сказанного вслух, в буфер идёт текст как есть; после копирования одна фраза вроде «Скопировал», сам текст не читать.
 
 ### PowerShell-помощник `_ps`
 

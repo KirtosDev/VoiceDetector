@@ -131,6 +131,9 @@ are not enough), then answer briefly. Do not open the browser for such questions
 - If a tool answers AMBIGUOUS, ask the user which option they meant.
 - Programs and desktop shortcuts start with launch_app; to start one with command-line parameters pass them in \
 args. You need no other command line, never say you have no access to it.
+- "Copy ..." / "в буфер обмена" means clipboard_copy with the exact text the user wants to paste (it may be long, \
+with links and digits: the no-links rule is only for what you say). After it say one short phrase like \
+«Скопировал», never read the copied text aloud.
 Current date and time: {now}. This is the real current date: your own knowledge is older, so never call this date \
 the future; for anything recent rely on net_search."""
 
@@ -587,6 +590,13 @@ TOOLS = [
                              "brightness_down", "brightness_set", "screen_off", "screen_on"]},
          "value": {"type": "integer", "description": "percent 0-100 for volume_set and brightness_set"}},
         ["action"]),
+    _fn("clipboard_copy", "Put text into the clipboard so the user can paste it anywhere with Ctrl+V. Use it when "
+        "the user asks to copy something («скопируй», «в буфер обмена», «чтобы я вставил»). Decide yourself what "
+        "text they mean and pass exactly that text: dictated words after «скопируй» (fix recognition errors, add "
+        "punctuation and capital letters, write numbers as digits), a part of your previous answer or of a tool "
+        "result (an address, phone, link, code, name), or your whole last answer. Pass only the text itself, "
+        "without quotes or comments. If it is unclear what to copy, ask instead of guessing.",
+        {"text": {"type": "string", "description": "the exact text to put into the clipboard"}}, ["text"]),
 ]
 
 
@@ -996,6 +1006,53 @@ def t_open_folder(args):
     return f"opened folder {path}"
 
 
+def _set_clipboard(text):
+    """Текст в буфер обмена через WinAPI. Qt-буфер трогать можно только из GUI-потока,
+    а инструменты работают в рабочем потоке помощника, поэтому напрямую CF_UNICODETEXT."""
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    u.OpenClipboard.argtypes = [wintypes.HWND]
+    u.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    u.SetClipboardData.restype = wintypes.HANDLE
+    k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k.GlobalAlloc.restype = wintypes.HGLOBAL
+    k.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x0002
+
+    data = ctypes.create_unicode_buffer(text)  # с завершающим нулём, UTF-16
+    size = ctypes.sizeof(data)
+    # буфер может держать другая программа: несколько коротких попыток
+    for _ in range(20):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        raise ToolError("the clipboard is busy with another program, try again")
+    try:
+        u.EmptyClipboard()
+        h = k.GlobalAlloc(GMEM_MOVEABLE, size)
+        if not h:
+            raise ToolError("not enough memory for the clipboard")
+        p = k.GlobalLock(h)
+        ctypes.memmove(p, data, size)
+        k.GlobalUnlock(h)
+        if not u.SetClipboardData(CF_UNICODETEXT, h):
+            k.GlobalFree(h)  # память переходит системе только при успехе
+            raise ToolError(f"could not put text into the clipboard (error {ctypes.get_last_error()})")
+    finally:
+        u.CloseClipboard()
+
+
+def t_clipboard_copy(args):
+    text = _arg(args, "text")
+    _set_clipboard(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    return (f"copied {len(text)} characters to the clipboard, the user can paste them with Ctrl+V. "
+            "Confirm in one short phrase, do not read the text aloud.")
+
+
 _VK = {"play_pause": 0xB3, "next": 0xB0, "prev": 0xB1, "stop": 0xB2, "volume_up": 0xAF, "volume_down": 0xAE,
        "mute": 0xAD}
 
@@ -1238,7 +1295,7 @@ def t_datetime(args):
 
 HANDLERS = {"net_search": t_net_search, "datetime": t_datetime, "browser_open": t_browser_open, "net_read": t_net_read, "launch_app": t_launch_app, "desktop_list": t_desktop_list,
             "open_url": t_open_url, "browser_search": t_browser_search, "open_folder": t_open_folder,
-            "media": t_media, "system": t_system, "weather": t_weather}
+            "media": t_media, "system": t_system, "weather": t_weather, "clipboard_copy": t_clipboard_copy}
 
 
 TEXT_TOOLS = """
