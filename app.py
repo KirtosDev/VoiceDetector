@@ -48,9 +48,7 @@ DEFAULTS = {
     "beep": False,
     "autostart": False,
     "enabled": True,
-    "count": 0,         # счётчик превышений
     "scream_threshold": -15,  # дБ, порог крика (выше обычного порога)
-    "scream_count": 0,  # счётчик криков
     "reminders": [],    # список напоминаний (см. REM_DEFAULT)
     "presence": False,  # имитация присутствия (анти-AFK для Discord и т.п.)
     "presence_idle": 3, # минут бездействия, после которых шевелим мышь
@@ -305,6 +303,9 @@ class Overlay(QWidget):
         p.setPen(QColor(255, 255, 255))
         f = QFont("Segoe UI", 38)
         f.setBold(True)
+        # с пиком в дБ текст длиннее: уменьшаем шрифт, пока не влезет с полями
+        while f.pointSize() > 20 and QFontMetrics(f).horizontalAdvance(self.text) > self.width() - 48:
+            f.setPointSize(f.pointSize() - 2)
         p.setFont(f)
         p.drawText(self.rect(), Qt.AlignCenter, self.text)
 
@@ -610,6 +611,7 @@ class MainWindow(QWidget):
         self.last_over = 0.0
         self.scream_ms = 0
         self.ep_scream = False  # в текущем эпизоде уже был крик
+        self.ep_peak = DB_MIN   # пик уровня в текущем эпизоде превышения, дБ
         self.cal = None
         self.tray_notified = False
 
@@ -708,19 +710,13 @@ class MainWindow(QWidget):
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
 
-        # счётчик, сброс и калибровка в одной строке
+        # калибровка справа
         row = QHBoxLayout()
-        self.count_lbl = QLabel()
-        self.count_lbl.setStyleSheet("font-weight:bold")
-        row.addWidget(self.count_lbl, 1)
-        reset_btn = QPushButton("Сбросить счётчик")
-        reset_btn.clicked.connect(self._reset_count)
-        row.addWidget(reset_btn)
+        row.addStretch(1)
         self.cal_btn = QPushButton("Калибровка порога")
         self.cal_btn.clicked.connect(self._start_cal)
         row.addWidget(self.cal_btn)
         lay.addLayout(row)
-        self._show_count()
 
         self.status = QLabel("")
         self.status.setStyleSheet("color:#e05555")
@@ -1066,6 +1062,15 @@ class MainWindow(QWidget):
         self.as_barge.toggled.connect(lambda x: self._as_set("barge_in", x))
         cell("barge", "", self.as_barge)
 
+        self.as_fix = QCheckBox("Исправлять распознанное по смыслу")
+        self.as_fix.setToolTip("Перед ответом модель исправляет ошибки распознавания в команде с учётом последних "
+                               "реплик разговора («квен» → Qwen, неверные окончания, слитые слова). В журнале строка "
+                               "✏️ с исправленным текстом. Цена: отдельный запрос, около 0,5 с на маленькой модели "
+                               "и 2–4 с на большой MoE.")
+        self.as_fix.setChecked(bool(self.a.get("stt_fix", False)))
+        self.as_fix.toggled.connect(lambda x: self._as_set("stt_fix", x))
+        cell("sttfix", "", self.as_fix)
+
         # длинные подписи в списках не должны раздвигать окно шире экрана: список сжимается, полный текст — в выпадашке
         for cb in (self.as_mode, self.as_model, self.as_vosk, self.as_mic, self.as_voice, self.as_svoice, self.as_engine,
                    self.as_search, self.as_bmobile):
@@ -1073,7 +1078,7 @@ class MainWindow(QWidget):
             cb.setMinimumContentsLength(14)
 
         left = ("mode", "wake", "reply", "key", "keyblock", "follow", "barge", "mic", "tts", "tstream", "voice", "rate", "think", "budget")
-        right = ("model", "vosk", "ctx", "hist", "idle", "steps", "maxtok", "search", "bshow", "btext", "bmobile")
+        right = ("model", "vosk", "sttfix", "ctx", "hist", "idle", "steps", "maxtok", "search", "bshow", "btext", "bmobile")
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
@@ -1828,17 +1833,6 @@ class MainWindow(QWidget):
         save_settings(self.s)
         set_autostart(v)
 
-    # ---- счётчик превышений
-    def _show_count(self):
-        self.count_lbl.setText(
-            f"Превышений: {self.s['count']} · Криков: {self.s['scream_count']}")
-
-    def _reset_count(self):
-        self.s["count"] = 0
-        self.s["scream_count"] = 0
-        save_settings(self.s)
-        self._show_count()
-
     # ---- калибровка: 3 с тишины, затем 5 с обычной речи
     def _start_cal(self):
         if self.cal is not None:
@@ -1893,31 +1887,31 @@ class MainWindow(QWidget):
         if self.smooth > thr:
             self.over_ms += TICK_MS
             self.last_over = now
+            # рост сглаженного уровня мгновенный, так что его максимум и есть пик сырого
+            self.ep_peak = max(self.ep_peak, self.smooth)
         else:
             self.over_ms = 0
+            if not self.overlay.want:  # эпизода нет, пик копим заново
+                self.ep_peak = DB_MIN
         self.scream_ms = self.scream_ms + TICK_MS if self.smooth > scr else 0
         is_scream = self.scream_ms >= SCREAM_MS
 
         if self.over_ms >= self.s["delay"] or is_scream:
             changed = False
             if not self.overlay.want:  # начался новый эпизод
-                self.s["count"] += 1
                 self.ep_scream = False
                 changed = True
             if is_scream and not self.ep_scream:  # в эпизоде впервые крик
                 self.ep_scream = True
-                self.s["scream_count"] += 1
                 changed = True
-            if changed:
-                save_settings(self.s)
-                self._show_count()
-                if self.s["beep"]:
-                    freq = 1200 if is_scream else 880
-                    threading.Thread(target=winsound.Beep, args=(freq, 150), daemon=True).start()
+            if changed and self.s["beep"]:
+                freq = 1200 if is_scream else 880
+                threading.Thread(target=winsound.Beep, args=(freq, 150), daemon=True).start()
+            peak = f"{self.ep_peak:.0f} дБ"
             if self.ep_scream:
-                self.overlay.set_content(f"НЕ КРИЧИ! ({self.s['scream_count']})", True)
+                self.overlay.set_content(f"НЕ КРИЧИ! {peak}", True)
             else:
-                self.overlay.set_content(f"ТИШЕ! ({self.s['count']})", False)
+                self.overlay.set_content(f"ТИШЕ! {peak}", False)
             self.overlay.show_overlay()
         elif self.smooth <= thr:
             # гистерезис: гасим, только когда ушли ниже порога на 3 дБ и прошла пауза

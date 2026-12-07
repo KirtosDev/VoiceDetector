@@ -10,3 +10,9 @@ PySide6-WebEngine
 # озвучка Silero (качественная нейросеть, русский, на процессоре): pip install torch --index-url https://download.pytorch.org/whl/cpu
 # torch не обязателен: без него помощник говорит голосом Windows. Модель (~60 МБ) скачивается сама в models\silero
 num2words
+# распознавание GigaAM-v4 (stt_gigaam.py), необязательно, нужен torch (см. выше). Ставить вручную:
+#   git clone https://github.com/salute-developers/GigaAM.git bin\GigaAM
+#   pip install --no-deps -e bin\GigaAM
+#   pip install "hydra-core==1.3.*" "omegaconf==2.3.*" "onnx==1.19.*" soundfile sentencepiece tqdm safetensors
+#   pip install --no-deps torchaudio==2.11.1 --index-url https://download.pytorch.org/whl/cpu
+# Модель: ветка rnnt https://huggingface.co/ai-sage/GigaAM-v4 в models\gigaam-v4-rnnt

@@ -96,6 +96,20 @@ mklink /J vosk-model-ru-0.42-fast\<папка> vosk-model-ru-0.42\<папка>
 
 Где взять: [vosk-model-small-ru-0.22 и/или vosk-model-ru-0.42](https://alphacephei.com/vosk/models), распаковать в `models\` (папка не входит в git).
 
+## GigaAM-v4 (`stt_gigaam.py`)
+
+Второй воркер с тем же протоколом (аргументы, stdin, stdout), что у `stt_worker.py`; `gate_db`, `resolve_device`, `say` импортирует из него. `Listener.run` выбирает воркер через `is_gigaam(md)` (`assistant.py`): папка модели начинается с `gigaam`. `list_vosk` ставит такие папки первыми (вид -1), то есть при пустом `vosk_model` по умолчанию берётся GigaAM.
+
+- Модель: ветка `rnnt` (она же `main`) https://huggingface.co/ai-sage/GigaAM-v4, лицензия MIT, файлы `config.json`, `model.safetensors`, `e2e_tokenizer.model`, `raw_tokenizer.model` в `models\gigaam-v4-rnnt`. CDN Сбера (`cdn.chatwm.opensmodel.sberdevices.ru`, его качает `gigaam.load_model("v4_rnnt")`) с этой машины не отвечает (таймаут, 403), поэтому берём с HF.
+- `prepare_ckpt`: при первом запуске собирает `v4_rnnt.ckpt` (`{"cfg": config.json["cfg"], "state_dict": веса без префикса "model."}`), его грузит `gigaam.load_model(путь, streaming=True)`. Удалишь ckpt: соберётся заново.
+- Пакет `gigaam`: клон `bin\GigaAM`, `pip install --no-deps -e` (без `--no-deps` он понизит onnxruntime, которым пользуются faster-whisper и pymupdf). Не установлен: воркер добавляет `bin\GigaAM` в `sys.path`.
+- torchaudio: для torch 2.15 сборки нет, стоит `torchaudio==2.11.1+cpu --no-deps` (чистый Python, нужен только `MelSpectrogram` и `resample`). Обновишь torch: проверь `import torchaudio`.
+- Поток: `CONTEXT_MS = 640` (варианты 160/320/640). Замер на CPU (4 потока), фраза 7,9 с: RTF 0,61 / 0,37 / 0,22 для 160/320/640, у 640 лучшая пунктуация. Голова `raw` убрана из `stream._decoders` (приватное поле `GigaAMStreaming`), декодируется только `e2e`.
+- Текст `e2e`: пунктуация, заглавные, числа цифрами. Слово-обращение и стоп-слова ищутся через `re.findall(r"[\wё]+", text.lower())`, знаки им не мешают; `numwords` на цифрах ничего не меняет.
+- Конец фразы: у GigaAM нет своего, решает шумовой шлюз. Речь громче порога открывает фразу, `TAIL` = 0,5 с тишины закрывает: `flush()` стрима -> `final`, `reset_state()`. Тишина вне фразы в модель не подаётся (процессор свободен). `partial`: весь накопленный текст фразы, не чаще 5 раз в с и при пустой очереди.
+- Микрофон открывается сразу в 16 кГц (`check_input_settings`), не вышло: родная частота и `torchaudio.functional.resample` на каждый блок 0,1 с.
+- `lag` для GigaAM в журнале советует перейти на Vosk «Large быструю».
+
 ## Числа словами (`numwords.py`)
 
 `words_to_digits(text)` (`numwords.py`) вызывается в `_work` (`assistant.py`) до модели. Если текст изменился, в журнал пишется строка `🔢 <что получила модель>`, и дальше работает уже цифровой текст (он же идёт в историю).

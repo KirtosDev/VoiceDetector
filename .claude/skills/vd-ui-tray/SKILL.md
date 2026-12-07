@@ -14,7 +14,7 @@ description: Окно и трей VoiceDetector: MainWindow, вкладки, м�
 - `save_settings(s)` (`app.py`): `makedirs`, запись JSON (`ensure_ascii=False`, `indent=2`, UTF-8); при ошибке молча ничего.
 - Пишется при каждом изменении виджета. Помощник получает `lambda: save_settings(self.s)` и тот же словарь `self.a = self.s["assistant"]` (`app.py`), поэтому его собственные изменения тоже уходят в файл.
 
-Дефолты верхнего уровня (`DEFAULTS`, `app.py`): `threshold` -35, `delay` 400, `hold` 1500, `device` "", `beep` False, `autostart` False, `enabled` True, `count` 0, `scream_threshold` -15, `scream_count` 0, `reminders` [], `presence` False, `presence_idle` 3, плюс раздел `assistant` из `ASSIST_DEFAULT` (`assistant.py`). Смысл ключей: vd-volume-monitor, vd-reminders, vd-presence.
+Дефолты верхнего уровня (`DEFAULTS`, `app.py`): `threshold` -35, `delay` 400, `hold` 1500, `device` "", `beep` False, `autostart` False, `enabled` True, `scream_threshold` -15, `reminders` [], `presence` False, `presence_idle` 3, плюс раздел `assistant` из `ASSIST_DEFAULT` (`assistant.py`). Смысл ключей: vd-volume-monitor, vd-reminders, vd-presence.
 
 ## MainWindow (`app.py`)
 
@@ -38,7 +38,7 @@ description: Окно и трей VoiceDetector: MainWindow, вкладки, м�
 
 ## Вкладка «Помощник» (`_build_assistant_tab`, `app.py`)
 
-`self.a = self.s["assistant"]`, `self.asst = Assistant(self.a, save_cb, SETTINGS_DIR)`. Настройки собираются в словарь `cells` (ключ -> подпись и виджет), порядок строк задаётся один раз: двухколоночная таблица [подпись | поле] [подпись | поле], левая колонка `left = (mode, wake, reply, key, keyblock, follow, barge, mic, tts, tstream, voice, rate, think, budget)`, правая `right = (model, vosk, ctx, hist, idle, steps, maxtok, search, bshow, btext, bmobile)` (`app.py`). Новый параметр: создать виджет, `cell(key, label, w)` и добавить ключ в нужный кортеж. Комбобоксы получают `AdjustToMinimumContentsLengthWithIcon` и минимум 14 символов, чтобы длинные подписи не раздвигали окно шире экрана.
+`self.a = self.s["assistant"]`, `self.asst = Assistant(self.a, save_cb, SETTINGS_DIR)`. Настройки собираются в словарь `cells` (ключ -> подпись и виджет), порядок строк задаётся один раз: двухколоночная таблица [подпись | поле] [подпись | поле], левая колонка `left = (mode, wake, reply, key, keyblock, follow, barge, mic, tts, tstream, voice, rate, think, budget)`, правая `right = (model, vosk, sttfix, ctx, hist, idle, steps, maxtok, search, bshow, btext, bmobile)` (`app.py`). Новый параметр: создать виджет, `cell(key, label, w)` и добавить ключ в нужный кортеж. Комбобоксы получают `AdjustToMinimumContentsLengthWithIcon` и минимум 14 символов, чтобы длинные подписи не раздвигали окно шире экрана.
 
 ### Верх вкладки
 - Чекбокс «Включить помощника (слушать слово-активацию)»: `enabled` (False), `_as_enabled`. Включение: `asst.start(_mic_index())`. Выключение: `asst.shutdown()`, `browser.unload()`, статус «Выключен, модель выгружена»; сразу закрываются микрофон и процесс распознавания, останавливается озвучка, `llama-server` выгружается из видеокарты; вопросы текстом при выключенном помощнике не принимаются, в фоне ничего не работает. Затем `_hook_sync()`.
@@ -55,6 +55,7 @@ description: Окно и трей VoiceDetector: MainWindow, вкладки, м�
 | Не передавать кнопку другим программам | `ptt_block` | True | `_as_key_block`: `hook.block` |
 | Разговор без слова | `follow_up` (0..600 с, шаг 10; 0 = «выкл - каждый раз со словом») | 60 | `_as_set` |
 | Замолкать, когда начинаю говорить | `barge_in` | True | `_as_set` |
+| Исправлять распознанное по смыслу | `stt_fix` | False | `_as_set`; ячейка `sttfix` в правой колонке после `vosk` (vd-assistant-core, `_fix_text`) |
 | Микрофон (+«Обновить») | `mic`: "@same" / "" / имя | "@same" | `_as_mic_changed`: перезапуск `asst.start` при включённом |
 | Озвучка | `tts_engine`: silero / windows | "silero" | `asst.reset_tts()`, переключает видимость голосов |
 | Говорить по ходу ответа | `tts_stream` | True | `_as_set` |

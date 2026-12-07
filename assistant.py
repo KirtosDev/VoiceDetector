@@ -76,9 +76,27 @@ ASSIST_DEFAULT = {
     "follow_up": 60,     # секунд после ответа слушать без слова-обращения (продолжение разговора), 0 — выкл
     "vosk_model": "",    # папка модели Vosk в models\ ("" — самая точная из имеющихся)
     "barge_in": True,    # заговорил во время ответа — озвучка обрывается и помощник слушает новую команду
+    "stt_fix": False,    # перед ответом исправлять ошибки распознавания по смыслу (отдельный запрос к модели)
     "chat_open": False,  # блок «Диалог» на вкладке развёрнут
     "live_open": False,  # блок «Живой вывод» модели развёрнут
 }
+
+
+# исправление распознанной команды по смыслу (stt_fix): отдельный короткий запрос до ответа
+FIX_PROMPT = (
+    "You fix speech-recognition errors in a Russian voice command addressed to a voice assistant named «{name}». "
+    "Recognition mishears words: wrong endings, split or merged words, similar-sounding words, foreign names and "
+    "brands written in Russian letters (e.g. «квен» means Qwen). Use the recent conversation to understand what "
+    "the user means. Return ONLY the corrected command in Russian with punctuation: same meaning, same person, "
+    "nothing added. Do not answer it, do not explain. If there is nothing to fix, return it unchanged.\n"
+    "Change a word only to a similar-sounding one that fits better; never replace it with a word of different "
+    "sound or meaning. Glue split pieces back into one word.\n"
+    "Examples:\n"
+    "открой брау зер и на йди рецепт борща -> Открой браузер и найди рецепт борща.\n"
+    "скачай квен четыре и запусти лама сервер -> Скачай Qwen 4 и запусти llama-server.\n"
+    "по ставь будильник на семь утро -> Поставь будильник на семь утра.\n"
+    "сделай по громче -> Сделай погромче.")
+FIX_HISTORY = 3  # сколько последних обменов показать для контекста
 
 
 def reasoning_fields(s):
@@ -175,6 +193,54 @@ def llama_exe():
     return None
 
 
+MOE_CPU_RATIO = 0.9  # доля слоёв MoE, чьи эксперты лежат в ОЗУ (как в пресете панели: 6 ГБ видеокарты)
+_GGUF_FMT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+
+def gguf_meta(path, want=("block_count", "expert_count")):
+    """Метаданные GGUF: {"arch": ..., "block_count": ..., "expert_count": ...}. Читает заголовок, пока не найдёт
+    нужные ключи `<arch>.<имя>` (они идут до огромных массивов токенизатора). Ошибка или нет ключа: чего нет, того нет."""
+    import struct
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            rd = lambda fmt: struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+            rs = lambda: f.read(rd("<Q")).decode("utf-8", "replace")
+
+            def val(t):
+                if t == 8:
+                    return rs()
+                if t == 9:  # массив: пропускаем, значения не нужны
+                    et, n = rd("<I"), rd("<Q")
+                    if et == 8:
+                        for _ in range(n):
+                            f.seek(rd("<Q"), 1)
+                    elif et in _GGUF_FMT:
+                        f.seek(struct.calcsize(_GGUF_FMT[et]) * n, 1)
+                    else:
+                        for _ in range(n):
+                            val(et)
+                    return None
+                return rd(_GGUF_FMT[t])
+
+            if f.read(4) != b"GGUF":
+                return out
+            rd("<I"), rd("<Q")  # версия, число тензоров
+            for _ in range(rd("<Q")):
+                key, v = rs(), val(rd("<I"))
+                if key == "general.architecture":
+                    out["arch"] = v
+                elif "arch" in out and key.startswith(out["arch"] + "."):
+                    name = key[len(out["arch"]) + 1:]
+                    if name in want:
+                        out[name] = v
+                if all(k in out for k in want):
+                    break
+    except Exception:
+        pass
+    return out
+
+
 def _http_json(url, data=None, timeout=10):
     body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
@@ -233,17 +299,27 @@ class LlamaServer:
             self.port = self._free_port()
             args = [str(exe), "-m", model, "-c", str(ctx), "-ngl", str(self.ngl), "-np", "1",
                     "--host", "127.0.0.1", "--port", str(self.port), "--jinja"]
+            meta = gguf_meta(model)
+            moe = (meta.get("expert_count") or 0) > 1 and meta.get("block_count")
+            if moe:
+                # MoE целиком в видеокарту не влезает: эксперты большинства слоёв в ОЗУ, остальное на GPU.
+                # Параметры как у панели (замер Qwen4-35B-A3B на этом ноутбуке ~24 ток/с на 4K).
+                args += ["--n-cpu-moe", str(round(MOE_CPU_RATIO * meta["block_count"])),
+                         "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-fit", "off"]
+            # большой файл с диска читается дольше: 4 мин на обычную модель, до 10 мин на тяжёлую
+            limit = 600 if moe or _model_size(model) > 10 * 2**30 else 240
             os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
             log = open(self.log_path, "wb")
-            # приоритет ниже обычного: процессор в первую очередь распознаванию речи
+            # Приоритет ниже обычного: процессор в первую очередь распознаванию речи. MoE считает экспертов на
+            # процессоре, ей нужен обычный (замер Qwen4: +15 % скорости); распознавание с высоким всё равно выше.
+            prio = 0 if moe else subprocess.BELOW_NORMAL_PRIORITY_CLASS
             self.proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                         cwd=str(exe.parent),
-                                         creationflags=CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+                                         cwd=str(exe.parent), creationflags=CREATE_NO_WINDOW | prio)
             log.close()
             self.job.add(self.proc)
             self.key = (model, ctx)
             t0 = time.time()
-            while time.time() - t0 < 240:
+            while time.time() - t0 < limit:
                 if self.abort:  # помощника выключили во время загрузки
                     self._stop()
                     raise RuntimeError("Загрузка модели отменена")
@@ -259,7 +335,7 @@ class LlamaServer:
                     pass
                 time.sleep(0.5)
             self._stop()
-            raise RuntimeError("Модель не загрузилась за 4 минуты")
+            raise RuntimeError(f"Модель не загрузилась за {limit // 60} мин")
 
     def _has_tools(self):
         """Понимает ли шаблон модели инструменты (Qwen — да, Gemma 3 — нет). Не узнали — считаем, что да."""
@@ -1306,10 +1382,14 @@ def _synth(text, voice_name, rate):
 
 # ====================================================================== распознавание (Vosk)
 def list_vosk():
-    """Модели Vosk в models\\: [(папка, подпись)], большие (точнее) первыми."""
-    found = [p for p in MODELS_DIR.glob("vosk-model*") if p.is_dir()] if MODELS_DIR.is_dir() else []
+    """Модели распознавания в models\\: [(папка, подпись)], точные первыми. GigaAM (stt_gigaam.py, нужен torch)
+    стоит выше Vosk."""
+    found = ([p for p in MODELS_DIR.iterdir() if p.is_dir() and p.name.startswith(("vosk-model", "gigaam"))]
+             if MODELS_DIR.is_dir() else [])
 
-    def kind(p):  # 0 — Large быстрая, 1 — Large полная, 2 — Small
+    def kind(p):  # -1 — GigaAM, 0 — Large быстрая, 1 — Large полная, 2 — Small
+        if is_gigaam(p):
+            return -1, "GigaAM-v4: самая точная, с пунктуацией, ~1 ГБ, нужен torch"
         if "small" in p.name:
             return 2, "Small: грузится за секунду, ~0,1 ГБ, точность ниже"
         if (p / "rnnlm").is_dir():
@@ -1317,6 +1397,11 @@ def list_vosk():
         return 0, "Large быстрая (без RNNLM): почти так же точна, ~20 с, ~2,8 ГБ"
     found.sort(key=lambda p: (kind(p)[0], p.name))
     return [(p, f"{kind(p)[1]} — {p.name}") for p in found]
+
+
+def is_gigaam(p):
+    """Папка модели GigaAM (распознаёт stt_gigaam.py), а не Vosk."""
+    return Path(p).name.startswith("gigaam")
 
 
 def vosk_model_dir(name=""):
@@ -1710,7 +1795,8 @@ class Listener(threading.Thread):
                 if exe.stem.lower() == "pythonw" and exe.with_name("python.exe").exists():
                     exe = exe.with_name("python.exe")
                 self.proc = subprocess.Popen(
-                    [str(exe), str(Path(__file__).with_name("stt_worker.py")), str(md), self.device or "",
+                    [str(exe), str(Path(__file__).with_name("stt_gigaam.py" if is_gigaam(md) else "stt_worker.py")),
+                     str(md), self.device or "",
                      "1" if self.listen else "0"],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                     creationflags=CREATE_NO_WINDOW | subprocess.HIGH_PRIORITY_CLASS)  # речь важнее всего
@@ -1736,7 +1822,9 @@ class Listener(threading.Thread):
                     if self.on_info:
                         self.on_info(f"🐢 Распознавание отстаёт на {m['lag']} с"
                                      + (f", потеряно {m['drops'] / 10:.1f} с речи" if m.get("drops") else "")
-                                     + ": модель Vosk не успевает, выбери «Large быстрая» или Small")
+                                     + (": GigaAM не успевает на этом процессоре, выбери Vosk «Large быстрая»"
+                                        if is_gigaam(md) else
+                                        ": модель Vosk не успевает, выбери «Large быстрая» или Small"))
                 elif m.get("stage") == "ready":
                     self.on_stage("ready", f"{md.name}, микрофон: {m.get('mic') or 'по умолчанию'}")
                 elif m.get("stage") == "error":
@@ -2216,20 +2304,50 @@ class Assistant(QObject):
         self.cancel.clear()
         threading.Thread(target=self._work, args=(text, speak), daemon=True).start()
 
+    def _fix_text(self, text):
+        """Команда с исправленными ошибками распознавания (по смыслу и последним обменам). Любой сбой или
+        подозрительный ответ модели (пусто, сильно длиннее, отменили) — исходный текст."""
+        if self.cancel.is_set() or len(text.split()) < 2:
+            return text  # одно слово исправлять не по чему, а «да»/«нет» модель любит дописывать
+        self.state.emit("Уточняю, что сказано…")
+        lines = []
+        for q, a in self.history[-FIX_HISTORY:]:
+            lines += [f"User: {q}", f"Assistant: {(a or '(done)')[:300]}"]
+        user = ("Recent conversation:\n" + "\n".join(lines) + "\n\n" if lines else "") + "Recognized command:\n" + text
+        try:
+            r = self.server.chat({
+                "messages": [{"role": "system", "content": FIX_PROMPT.format(name=self.wake_name())},
+                             {"role": "user", "content": user}],
+                "temperature": 0, "max_tokens": len(text) // 2 + 40,
+                **reasoning_fields({"reasoning": False})}, 60)
+            out = r["choices"][0]["message"].get("content") or ""
+        except Exception as e:
+            self.log.emit(f"⚠ Исправление распознанного: {e}")
+            return text
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip().strip("«»\"'").strip()
+        if self.cancel.is_set() or not out or len(out) > len(text) * 1.6 + 20 or "\n" in out:
+            return text  # модель начала отвечать или пояснять вместо исправления
+        words = lambda s: re.findall(r"[\wё]+", s.lower().replace("ё", "е"))
+        if words(out) != words(text):  # только пунктуация и заглавные — не шумим в журнале
+            self.log.emit(f"✏️ {out}")
+        return out
+
     def _work(self, text, speak):
         pipe = None
         try:
             self.log.emit(f"🗣 {text}")
-            num = words_to_digits(text)  # «тридцать девяносто» -> «3090»: модель не гадает, какое число
-            if num != text:
-                self.log.emit(f"🔢 {num}")
-                text = num
             t0 = time.time()
             stream = bool(speak and self.s.get("tts_stream", True))
             if speak:
                 self._tts_warm()  # Silero грузится, пока загружается и думает модель
                 pipe = self._pipe = SpeechPipe(self, t0)
             self._ensure_llm()
+            if self.s.get("stt_fix"):
+                text = self._fix_text(text)
+            num = words_to_digits(text)  # «тридцать девяносто» -> «3090»: модель не гадает, какое число
+            if num != text:
+                self.log.emit(f"🔢 {num}")
+                text = num
             if not self.server.native_tools and getattr(self, "_warned", None) != self.server.key:
                 self._warned = self.server.key
                 self.log.emit("ℹ Шаблон этой модели не знает инструментов: вызываю их через текст (JSON). "
@@ -2438,14 +2556,36 @@ class Assistant(QObject):
         self.state.emit("Остановлено. " + self.idle_text())
 
 
+_SPLIT_RE = re.compile(r"-(\d{5})-of-(\d{5})$")  # модель, разбитая на части: name-00001-of-00002.gguf
+
+
+def _model_size(path):
+    """Размер модели в байтах; у разбитой (путь на первую часть) складываются все части."""
+    p = Path(path)
+    try:
+        m = _SPLIT_RE.search(p.stem)
+        if not m:
+            return p.stat().st_size
+        base = p.stem[:m.start()]
+        return sum(x.stat().st_size for x in p.parent.glob(f"{base}-*-of-{m.group(2)}.gguf"))
+    except OSError:
+        return 0
+
+
 def list_ggufs(root):
-    """GGUF-модели в папке (без mmproj): [(путь, подпись)]."""
+    """GGUF-модели в папке (без mmproj): [(путь, подпись)]. Разбитая модель одной строкой: путь на первую часть
+    (остальные llama-server подхватит сам), размер общий."""
     out = []
     try:
         for p in Path(root).rglob("*.gguf"):
             if "mmproj" in p.name.lower():
                 continue
-            out.append((str(p), f"{p.stem}  ({p.stat().st_size / 2**30:.1f} ГБ)"))
+            m = _SPLIT_RE.search(p.stem)
+            if m and int(m.group(1)) != 1:
+                continue
+            name = p.stem[:m.start()] if m else p.stem
+            parts = f", {int(m.group(2))} части" if m else ""
+            out.append((str(p), f"{name}  ({_model_size(p) / 2**30:.1f} ГБ{parts})"))
     except Exception:
         pass
     return sorted(out, key=lambda x: x[1].lower())

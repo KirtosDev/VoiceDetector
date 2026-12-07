@@ -9,7 +9,7 @@ description: Корень дерева скилов VoiceDetector, читать 
 
 Маленькая программа для Windows в трее (Python 3.10+, PySide6). Четыре функции, по вкладке на каждую:
 
-- громкость микрофона: плашка «ТИШЕ!» и «НЕ КРИЧИ!», пороги, калибровка, счётчики, сигнал (скил vd-volume-monitor);
+- громкость микрофона: плашка «ТИШЕ!» и «НЕ КРИЧИ!», пороги, калибровка, пик в дБ, сигнал (скил vd-volume-monitor);
 - напоминания: цикл или будильник, крупная плашка (vd-reminders);
 - присутствие (анти-AFK) для Discord и т.п. (vd-presence);
 - голосовой помощник на локальной модели: слово-активация, Vosk, llama-server, Silero, инструменты, мини-браузер (vd-assistant-core, vd-tools, vd-stt, vd-tts, vd-browser, vd-hotkeys).
@@ -25,6 +25,7 @@ description: Корень дерева скилов VoiceDetector, читать 
 | `browser.py` | мини-браузер на Chromium (Qt WebEngine), `MiniBrowser`, `ENGINES` | vd-browser |
 | `hotkeys.py` | `InputHook`, `binding_text`: глобальная кнопка «зажал, говоришь» (WH_MOUSE_LL, WH_KEYBOARD_LL) | vd-hotkeys |
 | `stt_worker.py` | распознавание Vosk в отдельном процессе | vd-stt |
+| `stt_gigaam.py` | распознавание GigaAM-v4 (torch) в отдельном процессе, тот же протокол | vd-stt |
 | `tts_silero.py` | озвучка Silero, `VOICES`, `prepare()` | vd-tts |
 | `numwords.py` | числа словами -> цифры до модели | vd-assistant-core |
 | `run.bat` | запуск с автоустановкой зависимостей | этот скил |
@@ -74,7 +75,7 @@ pythonw app.py --tray   :: сразу в трей
 
 Папка настроек `SETTINGS_DIR = %APPDATA%\VoiceDetector` (`app.py`, при отсутствии `APPDATA` берётся домашняя папка). В ней:
 
-- `settings.json`: все настройки, счётчики, напоминания, раздел `assistant` (ключи описаны в vd-ui-tray);
+- `settings.json`: все настройки, напоминания, раздел `assistant` (ключи описаны в vd-ui-tray);
 - `assistant.log`: журнал помощника, больше 2 МБ переносится в `assistant.log.1` (`app.py`);
 - `llama-server.log`: журнал сервера модели (`assistant.py`);
 - `browser\`: профиль мини-браузера (куки, данные сайтов, вход).
@@ -91,8 +92,9 @@ Python из Microsoft Store: `%APPDATA%` для него перенаправл�
 
 ## bin\ и models\ не в git: откуда брать
 
-- llama.cpp: https://github.com/ggml-org/llama.cpp/releases. Брать `llama-*-bin-win-cuda-13.5-x64.zip` и `cudart-llama-bin-win-cuda-13.5-x64.zip`, распаковать в `bin\llama`.
+- llama.cpp: https://github.com/ggml-org/llama.cpp/releases. Брать `llama-*-bin-win-cuda-13.5-x64.zip` и `cudart-llama-bin-win-cuda-13.5-x64.zip`, распаковать в `bin\llama`. Сейчас там сборка b13026 (копия `E:\AI\llama-builds\b13026\bin`, её же использует llm-panel), прежняя b12923 лежит в `bin\llama-b12923` для отката. Обновляешь сборку панели: копируй и сюда.
 - Vosk: https://alphacephei.com/vosk/models. `vosk-model-small-ru-0.22` и/или `vosk-model-ru-0.42` распаковать в `models\` (выбор модели и «быстрая» версия через mklink: vd-stt).
+- GigaAM-v4: клон https://github.com/salute-developers/GigaAM в `bin\GigaAM`, модель с https://huggingface.co/ai-sage/GigaAM-v4 (ветка rnnt) в `models\gigaam-v4-rnnt`; установка в `requirements.txt` и vd-stt.
 - Модель LLM (GGUF, по умолчанию `Qwen3-4B-Instruct-2507-Q4_K_M`, 2,3 ГБ) и озвучка Silero: vd-assistant-core, vd-tts.
 
 ## Автозапуск с Windows
@@ -110,7 +112,7 @@ Python из Microsoft Store: `%APPDATA%` для него перенаправл�
 
 - `vd-architecture`: этот скил, карта файлов, запуск, данные, зависимости.
 - `vd-ui-tray`: `MainWindow`, вкладки, трей и меню, иконка и подсказка, вкладка «Помощник» (виджеты, ключи settings.json), `load_settings`/`save_settings`, дефолты.
-- `vd-volume-monitor`: контроль громкости: `Audio`, `Overlay`, `Meter`, пороги, задержка, калибровка, счётчики, сигнал, выбор микрофона.
+- `vd-volume-monitor`: контроль громкости: `Audio`, `Overlay`, `Meter`, пороги, задержка, калибровка, пик в дБ на плашке, сигнал, выбор микрофона.
 - `vd-reminders`: напоминания: `ReminderOverlay`, `ReminderDialog`, `ReminderRow`, режимы цикл и один раз, хранение.
 - `vd-presence`: анти-AFK: `system_idle_sec`, `nudge_mouse`, `keep_awake`, настройки.
 - `vd-assistant-core`: класс `Assistant`, разговор, активация, follow-up, стоп-слова, `numwords`, модель и llama-server.
