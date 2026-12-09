@@ -26,6 +26,3 @@ settings.json
 # Голосовой помощник: llama-server и модель Vosk качаются отдельно (см. README)
 bin/
 models/
-
-# журнал Chromium (мини-браузер поиска)
-debug.log

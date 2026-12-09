@@ -27,11 +27,6 @@ import tts_silero
 from assistant import ASSIST_DEFAULT, Assistant, gate_db, list_ggufs, list_voices, list_vosk
 from hotkeys import InputHook, binding_text
 
-try:  # мини-браузер для поиска; Qt WebEngine нужно импортировать до создания QApplication
-    import browser as BR
-except Exception:  # нет пакета PySide6-WebEngine — поиск без окна (Bing)
-    BR = None
-
 APP_NAME = "VoiceDetector"
 TICK_MS = 50
 DB_MIN = -80.0  # нижняя граница шкалы индикатора
@@ -916,64 +911,11 @@ class MainWindow(QWidget):
         self.as_maxtok.valueChanged.connect(lambda x: self._as_set("max_tokens", x))
         cell("maxtok", "Размер ответа до:", self.as_maxtok)
 
-        # поиск в интернете: мини-браузер на Chromium с выбором поисковика или Bing без окна
-        srow = QHBoxLayout()
-        self.as_search = QComboBox()
-        if BR is not None:
-            for key, e in BR.ENGINES.items():
-                self.as_search.addItem(f"{e['label']} — мини-браузер", key)
-        self.as_search.addItem(AS.SEARCH_LABELS["bing_http"], "bing_http")
-        cur = self.a.get("search", "google") if BR is not None else "bing_http"
-        self.as_search.setCurrentIndex(max(0, self.as_search.findData(cur)))
-        self.as_search.setToolTip("Мини-браузер ищет как обычный пользователь (куки, вход, регион). Если поисковик "
-                                  "попросит проверку, окно выйдет вперёд, а помощник скажет её пройти; ответ на "
-                                  "этот вопрос придёт из Bing.")
-        self.as_search.currentIndexChanged.connect(
-            lambda i: self._as_set("search", self.as_search.itemData(i)))
-        srow.addWidget(self.as_search, 1)
-        self.as_bshow = QCheckBox("Показывать окно")
-        self.as_bshow.setToolTip("Во время поиска показывать маленькое окно браузера (без перехвата фокуса)")
-        self.as_bshow.setChecked(bool(self.a.get("browser_show", True)))
-        self.as_bshow.toggled.connect(self._as_bshow)
-        b_open = QPushButton("Открыть браузер")
-        b_open.setToolTip("Открыть мини-браузер: пройти проверку, войти в аккаунт поисковика, посмотреть поиск")
-        b_open.clicked.connect(lambda: self.browser and self.browser.open(self.a.get("search", "google")))
-        srow.addWidget(b_open)
-        if BR is None:
-            self.as_bshow.setEnabled(False)
-            b_open.setEnabled(False)
-            self.as_search.setToolTip("Мини-браузер недоступен: нет пакета PySide6-WebEngine")
-        cell("search", "Поиск:", srow)
-        cell("bshow", "", self.as_bshow)
-
-        self.as_btext = QCheckBox("Фоновый поиск только текстом")
-        self.as_btext.setToolTip("Страница поиска не грузит картинки, видео, звук, шрифты, оформление и рекламу: "
-                                 "помощнику нужен только текст. Если поисковик просит проверку, она грузится целиком")
-        self.as_btext.setChecked(bool(self.a.get("browser_text", True)))
-        self.as_btext.toggled.connect(self._as_btext)
-        cell("btext", "", self.as_btext)
-        self.as_bmobile = QComboBox()
-        self.as_bmobile.addItem("Мобильная версия", True)
-        self.as_bmobile.addItem("Настольная версия", False)
-        self.as_bmobile.setToolTip("Как мини-браузер представляется сайтам, которые ты просишь открыть: мобильные "
-                                   "версии легче и грузятся быстрее")
-        self.as_bmobile.setCurrentIndex(0 if self.a.get("browser_mobile", True) else 1)
-        self.as_bmobile.currentIndexChanged.connect(self._as_bmobile)
-        cell("bmobile", "Открытые сайты:", self.as_bmobile)
-        if BR is None:
-            self.as_btext.setEnabled(False)
-            self.as_bmobile.setEnabled(False)
-        
-        self.browser = None
-        if BR is not None:
-            self.browser = BR.MiniBrowser(os.path.join(SETTINGS_DIR, "browser"))
-            self.browser.show_on_search = bool(self.a.get("browser_show", True))
-            self.browser.text_search = bool(self.a.get("browser_text", True))
-            self.browser.mobile_sites = bool(self.a.get("browser_mobile", True))
-            self.browser.notice.connect(self.asst.log.emit)
-            self.browser.notice.connect(lambda m: self.tray.showMessage("VoiceDetector", m,
-                                                                        QSystemTrayIcon.Warning, 8000))
-            AS.BROWSER = self.browser
+        # поиск в интернете: браузер Obscura из tools\obscura (без окна), как у агентов llm-panel
+        web = QLabel("браузер Obscura (без окна)" if AS.webtools.obscura_exe() else "нет tools\\obscura")
+        web.setToolTip("Помощник ищет через DuckDuckGo и читает страницы встроенным браузером Obscura (stealth, "
+                       "с JavaScript), сайты по просьбе открывает в обычном браузере Windows")
+        cell("search", "Интернет:", web)
 
         self.as_think = QCheckBox("Рассуждать")
         self.as_think.setToolTip("Модель сначала думает, потом отвечает: умнее, но дольше. Работает только у "
@@ -1072,13 +1014,12 @@ class MainWindow(QWidget):
         cell("sttfix", "", self.as_fix)
 
         # длинные подписи в списках не должны раздвигать окно шире экрана: список сжимается, полный текст — в выпадашке
-        for cb in (self.as_mode, self.as_model, self.as_vosk, self.as_mic, self.as_voice, self.as_svoice, self.as_engine,
-                   self.as_search, self.as_bmobile):
+        for cb in (self.as_mode, self.as_model, self.as_vosk, self.as_mic, self.as_voice, self.as_svoice, self.as_engine):
             cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             cb.setMinimumContentsLength(14)
 
         left = ("mode", "wake", "reply", "key", "keyblock", "follow", "barge", "mic", "tts", "tstream", "voice", "rate", "think", "budget")
-        right = ("model", "vosk", "sttfix", "ctx", "hist", "idle", "steps", "maxtok", "search", "bshow", "btext", "bmobile")
+        right = ("model", "vosk", "sttfix", "ctx", "hist", "idle", "steps", "maxtok", "search")
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
@@ -1408,22 +1349,6 @@ class MainWindow(QWidget):
         self._as_set("ptt_block", v)
         self.hook.block = v
 
-    def _as_bshow(self, v):
-        self._as_set("browser_show", v)
-        if self.browser:
-            self.browser.show_on_search = v
-
-    def _as_btext(self, v):
-        self._as_set("browser_text", v)
-        if self.browser:
-            self.browser.text_search = v  # со следующего поиска
-
-    def _as_bmobile(self, i):
-        v = bool(self.as_bmobile.itemData(i))
-        self._as_set("browser_mobile", v)
-        if self.browser:
-            self.browser.set_mobile(v)  # открытая страница перезагрузится в новой версии
-
     def _as_vosk_changed(self, i):
         self._as_set("vosk_model", self.as_vosk.itemData(i) or "")
         if self.a["enabled"]:
@@ -1435,8 +1360,6 @@ class MainWindow(QWidget):
             self.asst.start(self._mic_index())
         else:
             self.asst.shutdown()
-            if self.browser:
-                self.browser.unload()  # процессы Chromium тоже закрыть
             self.as_state.setText("Выключен, модель выгружена")
         self._hook_sync()
 
@@ -1744,8 +1667,6 @@ class MainWindow(QWidget):
         keep_awake(False)
         self.hook.capturing = False
         self.hook.stop()
-        if self.browser:
-            self.browser.unload()
         self.asst.shutdown(wait=True)
         self.audio.stop()
         self.overlay.hide()

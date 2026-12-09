@@ -12,7 +12,7 @@ description: Корень дерева скилов VoiceDetector, читать 
 - громкость микрофона: плашка «ТИШЕ!» и «НЕ КРИЧИ!», пороги, калибровка, пик в дБ, сигнал (скил vd-volume-monitor);
 - напоминания: цикл или будильник, крупная плашка (vd-reminders);
 - присутствие (анти-AFK) для Discord и т.п. (vd-presence);
-- голосовой помощник на локальной модели: слово-активация, Vosk, llama-server, Silero, инструменты, мини-браузер (vd-assistant-core, vd-tools, vd-stt, vd-tts, vd-browser, vd-hotkeys).
+- голосовой помощник на локальной модели: слово-активация, Vosk, llama-server, Silero, инструменты, интернет через браузер Obscura (vd-assistant-core, vd-tools, vd-stt, vd-tts, vd-browser, vd-hotkeys).
 
 Одно окно `MainWindow` с вкладками «Громкость», «Напоминания», «Присутствие», «Помощник» плюс иконка в трее (vd-ui-tray). Закрытие окна крестиком только прячет его в трей, выход через меню трея.
 
@@ -22,7 +22,8 @@ description: Корень дерева скилов VoiceDetector, читать 
 |---|---|---|
 | `app.py` (~1940 строк) | точка входа `main()` (`app.py`), настройки, автозапуск, Win32 для присутствия, Audio/Overlay/Meter, напоминания, `MainWindow` (все вкладки, трей) | vd-ui-tray, vd-volume-monitor, vd-reminders, vd-presence |
 | `assistant.py` (~2190 строк) | `Assistant`, `ASSIST_DEFAULT`, llama-server, инструменты, озвучка SAPI, логика разговора | vd-assistant-core, vd-tools |
-| `browser.py` | мини-браузер на Chromium (Qt WebEngine), `MiniBrowser`, `ENGINES` | vd-browser |
+| `webtools.py` | интернет через браузер Obscura: `obscura_search`, `obscura_fetch`, MCP-клиент `BROWSER` (obscura_browser_*), `SITES`, `site_url` | vd-browser |
+| `tools/obscura/win-x64/` | браузер Obscura 0.2.8 (stealth): `obscura.exe`, `obscura-worker.exe`, VC++ DLL. **В git** (сборка самодостаточна) | vd-browser |
 | `hotkeys.py` | `InputHook`, `binding_text`: глобальная кнопка «зажал, говоришь» (WH_MOUSE_LL, WH_KEYBOARD_LL) | vd-hotkeys |
 | `stt_worker.py` | распознавание Vosk в отдельном процессе | vd-stt |
 | `stt_gigaam.py` | распознавание GigaAM-v4 (torch) в отдельном процессе, тот же протокол | vd-stt |
@@ -33,9 +34,8 @@ description: Корень дерева скилов VoiceDetector, читать 
 | `.gitignore` | что не идёт в git | этот скил |
 | `bin/` | `bin\llama`: llama.cpp (llama-server, CUDA DLL). Не в git | этот скил |
 | `models/` | `vosk-model-*`, `silero`. Не в git | этот скил |
-| `debug.log` | журнал Chromium (мини-браузер), в `.gitignore` | vd-browser |
 
-Модули `assistant`, `tts_silero`, `hotkeys` импортируются в `app.py` безусловно (`app.py`), `browser` под try/except (`app.py`): если нет WebEngine, `BR = None`.
+Модули `assistant`, `tts_silero`, `hotkeys` импортируются в `app.py` безусловно (`app.py`), `webtools` импортирует `assistant` (в app.py `AS.webtools`). Мини-браузер на Qt WebEngine (`browser.py`) удалён 09.12.2026, его место занял Obscura.
 
 ## Запуск
 
@@ -59,14 +59,14 @@ pythonw app.py --tray   :: сразу в трей
 
 Чтобы видеть ошибки, запускай `python app.py` (с консолью), а не `pythonw`.
 
-Подводный камень `run.bat`: проверка импорта не включает `num2words`, `pycaw`, `PySide6-WebEngine` и `torch`; если основные пакеты уже стоят, а новые добавили в `requirements.txt`, `run.bat` их сам не доставит: ставить `pip install -r requirements.txt` вручную. В `.gitattributes`: `* text=auto eol=lf`, `*.bat text eol=crlf` (bat хранить с CRLF).
+Подводный камень `run.bat`: проверка импорта не включает `num2words`, `pycaw` и `torch`; если основные пакеты уже стоят, а новые добавили в `requirements.txt`, `run.bat` их сам не доставит: ставить `pip install -r requirements.txt` вручную. В `.gitattributes`: `* text=auto eol=lf`, `*.bat text eol=crlf` (bat хранить с CRLF), `*.exe binary`, `*.dll binary`.
 
 ## Зависимости (`requirements.txt`)
 
 Обязательные: `PySide6-Essentials`, `sounddevice`, `numpy`, `vosk`, `comtypes`, `pycaw` (громкость и микрофон для инструмента `system`), `num2words`.
 
 Необязательные:
-- `PySide6-WebEngine`: мини-браузер на Chromium для поиска помощника; без него поиск идёт через Bing без окна (`bing_http`), в UI отключаются «Показывать окно», «Открыть браузер», строка «Мини-браузер».
+- Интернет помощника не требует пакетов: браузер Obscura лежит в `tools/obscura` (vd-browser). `PySide6-WebEngine` больше не нужен.
 - `torch` (в `requirements.txt` только комментарий): озвучка Silero, качественная русская нейросеть на процессоре. Ставить: `pip install torch --index-url https://download.pytorch.org/whl/cpu`. Без torch помощник говорит голосом Windows. Модель Silero (~60 МБ) скачивается сама в `models\silero`.
 
 Система: только Windows (winreg, winsound, ctypes WinDLL user32/kernel32, SAPI/OneCore через comtypes).
@@ -78,7 +78,7 @@ pythonw app.py --tray   :: сразу в трей
 - `settings.json`: все настройки, напоминания, раздел `assistant` (ключи описаны в vd-ui-tray);
 - `assistant.log`: журнал помощника, больше 2 МБ переносится в `assistant.log.1` (`app.py`);
 - `llama-server.log`: журнал сервера модели (`assistant.py`);
-- `browser\`: профиль мини-браузера (куки, данные сайтов, вход).
+- `browser\`: профиль удалённого мини-браузера, остался на старых установках, программа его не читает (можно удалить).
 
 Python из Microsoft Store: `%APPDATA%` для него перенаправляется (виртуализация AppData). Проверено на этой машине (`sys.executable` = `...\WindowsApps\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\python.exe`): реальная папка
 
@@ -103,7 +103,7 @@ Python из Microsoft Store: `%APPDATA%` для него перенаправл�
 
 ## Общие подводные камни
 
-- Qt WebEngine нужно импортировать до создания `QApplication` (поэтому импорт `browser` наверху `app.py`).
+- `tools/obscura` коммитится, в отличие от `bin/` и `models/`: без него помощник без интернета. Файлы до 100 МБ (предел GitHub).
 - Настройки пишутся в файл при каждом изменении (`save_settings`), без кнопки «Сохранить»; исключения при записи молча игнорируются.
 - Правишь поведение подсистемы: обновляй соответствующий скил.
 - В скилах ссылки на код по имени файла и функции, без номеров строк (они устаревают при каждой правке): место ищется grep по имени.
@@ -119,5 +119,5 @@ Python из Microsoft Store: `%APPDATA%` для него перенаправл�
 - `vd-tools`: инструменты помощника (дата, погода, поиск, запуск программ, ссылки, медиаклавиши и перемотка, громкость, микрофон, Wi-Fi, яркость, экран).
 - `vd-stt`: распознавание Vosk, `stt_worker.py`, модели, приоритеты, `🐢`.
 - `vd-tts`: озвучка Silero и Windows, смайлики, `_EMOJI_SOUNDS`.
-- `vd-browser`: мини-браузер на Chromium, поисковики, профиль, проверка «я не робот», открытие сайтов голосом.
+- `vd-browser`: интернет через браузер Obscura (`webtools.py`, `tools/obscura`): поиск, чтение страниц, obscura_browser_*, сайты по названию.
 - `vd-hotkeys`: `hotkeys.py`, глобальная кнопка «зажал, говоришь», режимы активации.
