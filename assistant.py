@@ -1872,6 +1872,7 @@ class Assistant(QObject):
         self._pending = []  # куски речи до отправки
         self._pend_timer = None
         self._pend_lock = threading.Lock()
+        self._voice_at = 0.0  # когда распознавание последний раз слышало речь (частичный текст)
         self._scanned = False
         self.ptt = False       # кнопка «зажал — говоришь» зажата
         self.ptt_wait = False  # отпустили, ждём остаток фразы от распознавания
@@ -2097,13 +2098,15 @@ class Assistant(QObject):
         return False
 
     def _on_partial(self, text):
+        if text.strip() and not self.speaking:  # речь ещё идёт: накопленное не отправляем (см. _flush)
+            self._voice_at = time.time()
         if self.speaking and not self.mute_pieces:
             self._barge(text)
         elif not self.busy.locked():  # что Vosk слышит прямо сейчас, пока фраза не закончена
             self.state.emit(f"🎙 {text}…")
 
     def _on_piece(self, text):
-        """Кусок речи от Vosk. Ждём send_delay мс тишины: если договорил после паузы, куски склеиваются."""
+        """Кусок речи от распознавания. Ждём send_delay мс тишины: если договорил после паузы, куски склеиваются."""
         if self.ptt or self.ptt_wait:  # кнопка зажата: всё сказанное — одна команда, без слова-обращения
             self._ptt_buf.append(text)
             return
@@ -2136,13 +2139,25 @@ class Assistant(QObject):
             self._pending.append(text)
             if self._pend_timer is not None:
                 self._pend_timer.cancel()
-            delay = max(0, int(self.s.get("send_delay", 800))) / 1000.0
-            self._pend_timer = threading.Timer(delay, self._flush)
+            self._pend_timer = threading.Timer(self._send_delay(), self._flush)
             self._pend_timer.daemon = True
             self._pend_timer.start()
 
+    def _send_delay(self):
+        return max(0, int(self.s.get("send_delay", 800))) / 1000.0
+
     def _flush(self):
+        """По таймеру: склеить куски и отдать фразу. Тишина считается от последнего частичного текста, а не от
+        конца куска: заговорил снова, а новый кусок ещё не закончен, значит, фраза продолжается и ждём дальше."""
         with self._pend_lock:
+            if self._pend_timer is not threading.current_thread():
+                return  # таймер уже заменён новым куском или сброшен
+            left = self._voice_at + self._send_delay() - time.time()
+            if left > 0.05 and self._pending:
+                self._pend_timer = threading.Timer(left, self._flush)
+                self._pend_timer.daemon = True
+                self._pend_timer.start()
+                return
             text = " ".join(self._pending).strip()
             self._pending = []
             self._pend_timer = None
