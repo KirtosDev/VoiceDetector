@@ -146,6 +146,10 @@ NUM_WORDS = ("ноль один одна два две три четыр пят�
              "шестьд семьд восемьд девян сто двест трист четырест сот тысяч миллион минус плюс целы десят сотых "
              "градус процент метр километр секунд минут час рубл доллар евро").split()
 AWAIT_SEC = 8  # после одного слова-обращения ждём команду столько секунд
+# Падежные окончания существительных, с которыми слово-обращение ещё узнаётся (см. _wake_index).
+# «ь» и глагольные хвосты сюда нарочно не входят: «брать» не должно будить «брат».
+WAKE_ENDINGS = {"", "а", "у", "е", "и", "ы", "о", "ю", "я", "ом", "ем", "ой", "ей", "ою", "ею", "ов", "ам", "ами", "ах"}
+WAKE_SOFT = set("аеиоуыэюяьй")  # на эти буквы слово кончается окончанием, а не основой
 
 
 # ====================================================================== llama-server
@@ -2173,11 +2177,19 @@ class Assistant(QObject):
         return ws[0] if ws else ""
 
     def _wake_index(self, words):
+        """Позиция слова-обращения во фразе или -1. Короткие слова только точно, длинные ещё в падежах:
+        после основы допускается лишь падежное окончание, иначе «брать», «брал», «брак» будили «брат»."""
         ws = self._wakes()
         for i, w in enumerate(words):
             w = w.replace("ё", "е")
-            for w0 in ws:  # короткие — точно, длинные — с поблажкой на окончание
-                if w == w0 or (len(w0) >= 4 and w.startswith(w0[:-1]) and len(w) - len(w0) <= 2):
+            for w0 in ws:
+                if w == w0:
+                    return i
+                if len(w0) < 4:
+                    continue
+                # «алиса» -> «алис-у», «конь» -> «кон-я»; у слов на согласную основа целиком: «брат-а»
+                stem = w0[:-1] if w0[-1] in WAKE_SOFT else w0
+                if w.startswith(stem) and w[len(stem):] in WAKE_ENDINGS:
                     return i
         return -1
 
@@ -2248,7 +2260,7 @@ class Assistant(QObject):
         if len(cw) <= 3 and (any(STOP_RE.match(w) for w in cw) or STOP_PAIRS.search(cmd)):
             self.stop_speech()
             return
-        self.ask(cmd)
+        self.ask(cmd, wake=words[i] if i >= 0 else None)
 
     def follow_sec(self):
         return max(0, int(self.s.get("follow_up", 60) or 0))
@@ -2273,8 +2285,8 @@ class Assistant(QObject):
         if self.listener:
             self.listener.mute(0.3)
 
-    def ask(self, text, speak=True):
-        """Вопрос текстом или голосом. Одновременно только один."""
+    def ask(self, text, speak=True, wake=None):
+        """Вопрос текстом или голосом. Одновременно только один. wake: слово, на которое сработал помощник."""
         if not self.s.get("enabled"):
             self.state.emit("Помощник выключен: включи галочку вверху вкладки")
             return
@@ -2282,7 +2294,7 @@ class Assistant(QObject):
             self.state.emit("Занят предыдущим вопросом")
             return
         self.cancel.clear()
-        threading.Thread(target=self._work, args=(text, speak), daemon=True).start()
+        threading.Thread(target=self._work, args=(text, speak, wake), daemon=True).start()
 
     def _fix_text(self, text):
         """Команда с исправленными ошибками распознавания (по смыслу и последним обменам). Любой сбой или
@@ -2312,10 +2324,11 @@ class Assistant(QObject):
             self.log.emit(f"✏️ {out}")
         return out
 
-    def _work(self, text, speak):
+    def _work(self, text, speak, wake=None):
         pipe = None
         try:
-            self.log.emit(f"🗣 {text}")
+            # слово-обращение из команды вырезано; в скобках видно, на что сработали (ложные срабатывания)
+            self.log.emit(f"🗣 [{wake}] {text}" if wake else f"🗣 {text}")
             t0 = time.time()
             stream = bool(speak and self.s.get("tts_stream", True))
             if speak:
