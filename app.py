@@ -4,6 +4,7 @@ import copy
 import ctypes
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -14,10 +15,11 @@ from ctypes import wintypes
 
 import numpy as np
 import sounddevice as sd
-from PySide6.QtCore import QDir, QLockFile, QPropertyAnimation, QRectF, Qt, QTimer
+from PySide6.QtCore import QDateTime, QDir, QLockFile, QPropertyAnimation, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QTextCharFormat
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSlider, QSpinBox, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
@@ -53,7 +55,12 @@ PRESENCE_IDLE_MIN, PRESENCE_IDLE_MAX = 1, 9  # Discord уводит в AFK об�
 
 REM_INTERVAL_MIN, REM_INTERVAL_MAX = 10, 300  # шаг напоминания, минуты (10 мин … 5 ч)
 REM_ONCE_MIN = 1                              # одноразовый будильник: от 1 минуты
-REM_SHOW_MIN, REM_SHOW_MAX = 3, 1800         # сколько висит плашка, секунды
+REM_SHOW_MIN, REM_SHOW_MAX = 0, 1800         # сколько висит плашка, секунды; 0 — пока не кликнешь
+# цвета плашки в режиме «Случайный»: насыщенные, но не кислотные, белый текст на них читается
+REM_PALETTE = [
+    (25, 125, 90), (30, 100, 170), (120, 60, 170), (175, 50, 90), (200, 90, 30),
+    (20, 130, 140), (70, 110, 40), (150, 40, 40), (60, 70, 160), (140, 90, 20),
+]
 REM_DEFAULT = {
     "text": "Пора размяться! Встань, потянись, 10 приседаний",
     "interval": 60,   # минуты между напоминаниями
@@ -64,6 +71,8 @@ REM_DEFAULT = {
     "once": False,    # одноразовый будильник: сработал и остановился
     "done": False,    # одноразовый уже сработал
     "next_at": 0.0,   # время следующего показа (epoch)
+    "color": "",      # цвет плашки «#rrggbb», пусто — случайный при каждом показе
+    "start_at": 0.0,  # от какого момента считается интервал (epoch), см. rem_first_at
 }
 
 
@@ -320,8 +329,18 @@ def fmt_interval(minutes):
     return f"{h} ч" if h else f"{m} мин"
 
 
+def rem_first_at(start, interval_min, once, now):
+    """Когда сработать, если считать от start. Будильник: start + интервал (может быть в прошлом,
+    это проверяет диалог). Цикл: ближайший шаг после now, пропущенные шаги не показываются пачкой."""
+    step = max(1, int(interval_min)) * 60
+    t = start + step
+    if once or t > now:
+        return t
+    return t + (int((now - t) // step) + 1) * step
+
+
 class ReminderOverlay(QWidget):
-    """Крупная плашка по центру экрана. Висит заданное время, клик — закрыть.
+    """Крупная плашка по центру экрана. Висит заданное время (0 — пока не кликнут), клик — закрыть.
     Если сработало несколько напоминаний сразу, показывает их по очереди."""
 
     def __init__(self):
@@ -334,12 +353,20 @@ class ReminderOverlay(QWidget):
         self.setCursor(Qt.PointingHandCursor)
         self.queue = []
         self.text = ""
-        self.until = 0.0
+        self.until = 0.0  # 0 — висит до клика
+        self.color = QColor(*REM_PALETTE[0])
+        self._last_rgb = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
 
-    def push(self, text, show_sec):
-        self.queue.append((text, show_sec))
+    def push(self, text, show_sec, color=""):
+        """color: «#rrggbb» или пусто (случайный из палитры, не тот же, что в прошлый раз)."""
+        c = QColor(color) if color else QColor()
+        if not c.isValid():
+            rgb = random.choice([x for x in REM_PALETTE if x != self._last_rgb])
+            self._last_rgb = rgb
+            c = QColor(*rgb)
+        self.queue.append((text, show_sec, c))
         if not self.isVisible():
             self._next()
 
@@ -353,8 +380,8 @@ class ReminderOverlay(QWidget):
             self.timer.stop()
             self.hide()
             return
-        self.text, sec = self.queue.pop(0)
-        self.until = time.time() + sec
+        self.text, sec, self.color = self.queue.pop(0)
+        self.until = time.time() + sec if sec > 0 else 0.0
         scr = QApplication.primaryScreen().geometry()
         w, h = int(scr.width() * 0.6), int(scr.height() * 0.4)
         self.setGeometry(scr.center().x() - w // 2, scr.center().y() - h // 2, w, h)
@@ -364,7 +391,7 @@ class ReminderOverlay(QWidget):
         self.timer.start(250)
 
     def _tick(self):
-        if time.time() >= self.until:
+        if self.until and time.time() >= self.until:
             self._next()
         else:
             self.update()
@@ -375,7 +402,12 @@ class ReminderOverlay(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor(25, 125, 90, 242))
+        bg = QColor(self.color)
+        bg.setAlpha(242)
+        p.setBrush(bg)
+        # на светлом цвете белый текст теряется: берём тёмный
+        light = 0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue() > 170
+        ink = QColor(25, 25, 25) if light else QColor(255, 255, 255)
         p.setPen(Qt.NoPen)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(2, 2, -2, -2), 36, 36)
         # текст: подбираем размер шрифта, чтобы влез
@@ -391,18 +423,23 @@ class ReminderOverlay(QWidget):
                 break
             size -= 2
         p.setFont(f)
-        p.setPen(QColor(255, 255, 255))
+        p.setPen(ink)
         p.drawText(r, flags, self.text)
         f2 = QFont("Segoe UI", 13)
         p.setFont(f2)
-        p.setPen(QColor(255, 255, 255, 190))
-        left = max(0.0, self.until - time.time())
-        p.drawText(self.rect().adjusted(0, 0, 0, -24), Qt.AlignHCenter | Qt.AlignBottom,
-                   f"скроется через {fmt_dur(left)} · клик — закрыть")
+        ink.setAlpha(190)
+        p.setPen(ink)
+        if self.until:
+            left = max(0.0, self.until - time.time())
+            hint = f"скроется через {fmt_dur(left)} · клик — закрыть"
+        else:
+            hint = "клик — закрыть"
+        p.drawText(self.rect().adjusted(0, 0, 0, -24), Qt.AlignHCenter | Qt.AlignBottom, hint)
 
 
 class ReminderDialog(QDialog):
-    def __init__(self, parent, rem, title):
+    def __init__(self, parent, rem, title, start=None):
+        """start: от какого момента считать (epoch); None — текущий момент."""
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(420)
@@ -431,12 +468,45 @@ class ReminderDialog(QDialog):
         self.interval.setValue(int(rem["interval"]))
         self.int_hint.setText(f"= {fmt_interval(self.interval.value())}")
 
+        # от какого момента считать интервал; по умолчанию сейчас
+        self.start = QDateTimeEdit()
+        self.start.setCalendarPopup(True)
+        self.start.setDisplayFormat("dd.MM.yyyy HH:mm")
+        self.start0 = QDateTime.fromSecsSinceEpoch(int(start if start else time.time()))
+        self.start.setDateTime(self.start0)
+        form.addRow("Считать с:", self.start)
+        self.first = QLabel()
+        self.first.setStyleSheet("color:#999")
+        form.addRow("", self.first)
+        self.start.dateTimeChanged.connect(self._upd_first)
+        self.interval.valueChanged.connect(self._upd_first)
+        self.once.toggled.connect(self._upd_first)
+
         self.show_sec = QSpinBox()
         self.show_sec.setRange(REM_SHOW_MIN, REM_SHOW_MAX)
         self.show_sec.setSingleStep(5)
         self.show_sec.setSuffix(" с")
+        self.show_sec.setSpecialValueText("до клика")  # 0: плашка не закрывается сама
         self.show_sec.setValue(int(rem["show"]))
         form.addRow("Плашка висит:", self.show_sec)
+
+        # цвет: случайный при каждом показе или свой
+        self.color = QColor(rem.get("color") or "")
+        self.color_mode = QComboBox()
+        self.color_mode.addItems(["Случайный", "Свой"])
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedWidth(90)
+        self.color_btn.setToolTip("Выбрать цвет плашки")
+        self.color_btn.clicked.connect(self._pick_color)
+        crow = QHBoxLayout()
+        crow.addWidget(self.color_mode)
+        crow.addWidget(self.color_btn)
+        crow.addStretch(1)
+        form.addRow("Цвет плашки:", crow)
+        self.color_mode.setCurrentIndex(1 if self.color.isValid() else 0)
+        self.color_mode.currentIndexChanged.connect(self._on_color_mode)
+        self._show_color()
+        self._upd_first()
 
         self.sound = QCheckBox("Звуковой сигнал")
         self.sound.setChecked(rem["sound"])
@@ -455,10 +525,59 @@ class ReminderDialog(QDialog):
         self.interval.setRange(REM_ONCE_MIN if once else REM_INTERVAL_MIN, REM_INTERVAL_MAX)
         self.int_label.setText("Сработать через:" if once else "Напоминать каждые:")
 
+    def _upd_first(self, *_):
+        now = time.time()
+        t = rem_first_at(self.start_at(), self.interval.value(), self.once.isChecked(), now)
+        when = QDateTime.fromSecsSinceEpoch(int(t)).toString("dd.MM.yyyy HH:mm")
+        if self.once.isChecked() and t <= now:
+            self.first.setText(f"Срок уже прошёл ({when})")
+            self.first.setStyleSheet("color:#e05555")
+        else:
+            self.first.setText(f"Первое срабатывание: {when}")
+            self.first.setStyleSheet("color:#999")
+            self.start.setStyleSheet("")
+
+    def _show_color(self):
+        custom = self.color_mode.currentIndex() == 1 and self.color.isValid()
+        self.color_btn.setEnabled(self.color_mode.currentIndex() == 1)
+        if custom:
+            self.color_btn.setText(self.color.name())
+            self.color_btn.setStyleSheet(f"background:{self.color.name()}")
+        else:
+            self.color_btn.setText("Выбрать…")
+            self.color_btn.setStyleSheet("")
+
+    def _on_color_mode(self, i):
+        if i == 1 and not self.color.isValid():
+            self._pick_color()
+        self._show_color()
+
+    def _pick_color(self):
+        init = self.color if self.color.isValid() else QColor(*REM_PALETTE[0])
+        c = QColorDialog.getColor(init, self, "Цвет плашки")
+        if c.isValid():
+            self.color = c
+        elif not self.color.isValid():  # отменили, а своего цвета так и нет: остаётся случайный
+            self.color_mode.blockSignals(True)
+            self.color_mode.setCurrentIndex(0)
+            self.color_mode.blockSignals(False)
+        self._show_color()
+
+    def start_at(self):
+        return float(self.start.dateTime().toSecsSinceEpoch())
+
+    def start_changed(self):
+        return self.start.dateTime() != self.start0
+
     def _ok(self):
         if not self.text.toPlainText().strip():
             self.text.setFocus()
             return
+        if self.once.isChecked() and rem_first_at(self.start_at(), self.interval.value(), True, time.time()) <= time.time():
+            self._upd_first()
+            self.start.setStyleSheet("border:1px solid #e05555")
+            self.start.setFocus()
+            return  # будильник в прошлом не заводим
         self.accept()
 
     def values(self):
@@ -469,6 +588,7 @@ class ReminderDialog(QDialog):
             "sound": self.sound.isChecked(),
             "active": self.active.isChecked(),
             "once": self.once.isChecked(),
+            "color": self.color.name() if self.color_mode.currentIndex() == 1 and self.color.isValid() else "",
         }
 
 
@@ -525,7 +645,8 @@ class ReminderRow(QFrame):
             state = "не запущено"
         mode = (f"⏰ один раз, {fmt_interval(r['interval'])}" if r["once"]
                 else f"🔁 каждые {fmt_interval(r['interval'])}")
-        self.sub.setText(f"{mode} · плашка {r['show']} с · {state}")
+        show = f"{r['show']} с" if r["show"] else "до клика"
+        self.sub.setText(f"{mode} · плашка {show} · {state}")
         self.start_btn.setText("Стоп" if r["running"] else "Старт")
         self.start_btn.setEnabled(r["active"])
         self.active.blockSignals(True)
@@ -1525,22 +1646,29 @@ class MainWindow(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         rem.update(dlg.values())
-        if rem["once"] and rem["active"]:  # будильник: создал — и он уже тикает
+        rem["start_at"] = dlg.start_at()
+        if rem["active"]:  # создал — и отсчёт уже идёт от «Считать с»
             rem["running"] = True
-            rem["next_at"] = time.time() + rem["interval"] * 60
+            rem["next_at"] = rem_first_at(rem["start_at"], rem["interval"], rem["once"], time.time())
         self.s["reminders"].append(rem)
         save_settings(self.s)
         self._add_rem_row(rem)
 
     def _rem_edit(self, row):
         r = row.rem
-        dlg = ReminderDialog(self, r, "Изменить напоминание")
+        # идёт отсчёт: в поле его начало (следующий показ минус интервал), иначе сейчас
+        start = r["next_at"] - r["interval"] * 60 if r["running"] else None
+        dlg = ReminderDialog(self, r, "Изменить напоминание", start)
         if dlg.exec() != QDialog.Accepted:
             return
         old = (r["interval"], r["once"])
         r.update(dlg.values())
-        if r["running"] and (r["interval"], r["once"]) != old:
-            r["next_at"] = time.time() + r["interval"] * 60
+        # поменяли время начала: считаем от него (и запускаем); поменяли интервал или режим: заново
+        if r["active"] and dlg.start_changed() or r["running"] and (r["interval"], r["once"]) != old:
+            r["start_at"] = dlg.start_at()
+            r["running"] = r["running"] or dlg.start_changed()
+            r["done"] = False
+            r["next_at"] = rem_first_at(r["start_at"], r["interval"], r["once"], time.time())
         save_settings(self.s)
         row.refresh(time.time())
 
@@ -1579,7 +1707,7 @@ class MainWindow(QWidget):
         for row in self.rem_rows:
             r = row.rem
             if r["active"] and r["running"] and now >= r["next_at"]:
-                self.rem_overlay.push(r["text"], r["show"])
+                self.rem_overlay.push(r["text"], r["show"], r["color"])
                 if r["sound"]:
                     threading.Thread(target=winsound.Beep, args=(660, 300), daemon=True).start()
                 if r["once"]:  # будильник: сработал и остановился, «Старт» — завести снова
